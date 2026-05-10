@@ -1,0 +1,516 @@
+function [mdl, chartObj] = odeBuilder_cps(modes, transitions, params, outputs, mdl, opts)
+%ODEBUILDER_CPS  Build a CyberPhysicalSystem Simulink model from mode descriptions.
+%
+%   [MODEL, CHART] = ODEBUILDER_CPS(MODES, TRANSITIONS, PARAMS, OUTPUTS, MODELNAME, OPTS)
+%
+%   Builds a Stateflow chart with Simulink-based states (one per operating mode).
+%   Each mode's continuous dynamics are built by odeBuilder, then copied into the
+%   corresponding SimulinkBasedState. Transitions with guards and reset actions
+%   are added between modes.
+%
+%   Inputs:
+%     MODES       - struct array, one per operating mode:
+%                     .name     - string, mode name (e.g., 'Slipping')
+%                     .equations - string, equation string for this mode
+%                     .ic       - struct, initial conditions keyed by state name
+%                                 e.g., struct('we', 0.5, 'wv', 0)
+%
+%     TRANSITIONS - struct array, one per transition:
+%                     .source      - string, source mode name ('' = default transition)
+%                     .destination - string, destination mode name
+%                     .guard       - string, Stateflow guard expression (without [])
+%                     .action      - string, Stateflow action expression (without {})
+%
+%     PARAMS      - struct, parameter name-value pairs assigned to base workspace
+%                   e.g., struct('g', 9.81, 'e', 0.8)
+%
+%     OUTPUTS     - cell array of state names to log as chart outputs
+%                   e.g., {'v', 'y'}
+%                   Each output gets a ToWorkspace block named 'log_<name>'
+%                   with workspace variable '<name>_log' (Timeseries).
+%
+%     MODELNAME   - string, name for the Simulink model
+%
+%     OPTS        - (optional) struct with options:
+%                     .solver   - string (default: 'ode45')
+%                     .stopTime - string (default: '10')
+%                     .maxStep  - string (default: 'auto')
+%                     .chartName - string (default: mdl)
+%                     .inputs   - cell array of variable names that should
+%                                 become chart Inputs (time-varying signals)
+%                                 instead of Parameters (constants). These
+%                                 variables must also appear in PARAMS (for
+%                                 workspace values during the build phase).
+%                                 Inside each SimulinkBasedState, Constant
+%                                 blocks for these variables are replaced
+%                                 with Inport blocks. The caller wires
+%                                 signals to the chart's input ports.
+%                                 Port order matches opts.inputs order.
+%
+%   Outputs:
+%     MODEL       - string, model name (same as input)
+%     CHART       - Stateflow.Chart object handle
+%
+%   Example (bouncing ball):
+%     modes(1).name = 'FreeFall';
+%     modes(1).equations = '"\dot{v} = -g" "\dot{y} = v"';
+%     modes(1).ic = struct('v', 0, 'y', 10);
+%
+%     modes(2).name = 'Rest';
+%     modes(2).equations = '';  % empty = no dynamics (constant outputs)
+%     modes(2).ic = struct();
+%
+%     transitions(1) = struct('source','', 'destination','FreeFall', 'guard','', 'action','');
+%     transitions(2) = struct('source','FreeFall', 'destination','FreeFall', ...
+%         'guard','FreeFall.y <= 0 && abs(FreeFall.v) >= 0.5', ...
+%         'action','FreeFall.v = -0.8 * FreeFall.v; FreeFall.y = abs(FreeFall.y);');
+%     transitions(3) = struct('source','FreeFall', 'destination','Rest', ...
+%         'guard','FreeFall.y <= 0 && abs(FreeFall.v) < 0.5', 'action','');
+%
+%     params = struct('g', 9.81);
+%     outputs = {'v', 'y'};
+%     [mdl, ch] = odeBuilder_cps(modes, transitions, params, outputs, 'bouncing_ball');
+
+    %% Parse options
+    if nargin < 6, opts = struct(); end
+    solver   = getfield_default(opts, 'solver', 'ode45');
+    stopTime = getfield_default(opts, 'stopTime', '10');
+    maxStep  = getfield_default(opts, 'maxStep', 'auto');
+    chartName = getfield_default(opts, 'chartName', mdl);
+    inputNames = getfield_default(opts, 'inputs', {});
+
+    %% Assign parameters to base workspace
+    paramNames = fieldnames(params);
+    for i = 1:length(paramNames)
+        assignin('base', paramNames{i}, params.(paramNames{i}));
+    end
+
+    %% Phase 1: Build each mode's dynamics with odeBuilder (temporary models)
+    fprintf('=== odeBuilder_cps: Building %s ===\n', mdl);
+    tempModels = cell(length(modes), 1);
+    for i = 1:length(modes)
+        m = modes(i);
+
+        if isfield(m, 'equations') && ~isempty(m.equations)
+            eqStr = m.equations;
+        else
+            eqStr = '';
+        end
+
+        if isempty(eqStr)
+            tempModels{i} = '';  % no-dynamics mode
+            fprintf('  Mode "%s": no dynamics (static)\n', m.name);
+            continue;
+        end
+
+        tempName = sprintf('cps_temp_%s_%d', mdl, i);
+        try close_system(tempName, 0); catch; end
+
+        % Use odeBuilder (handles constants, ICs, wiring internally)
+        [~, ~, ~] = odeBuilder(eqStr, tempName, ...
+            'Params', params, 'IC', m.ic, 'Logging', false, 'Arrange', false);
+        tempModels{i} = tempName;
+
+        nBlocks = length(find_system(tempName, 'SearchDepth', 1, 'Type', 'block'));
+        fprintf('  Mode "%s": odeBuilder built %d blocks\n', m.name, nBlocks);
+    end
+
+    %% Phase 2: Create the CPS model with Stateflow chart
+    try close_system(mdl, 0); catch; end
+    new_system(mdl, 'Model');
+    open_system(mdl);
+
+    chartPath = [mdl '/' chartName];
+    add_block('sflib/Chart', chartPath);
+    rt = sfroot;
+    chartObj = rt.find('-isa', 'Stateflow.Chart', '-and', 'Path', chartPath);
+    chartObj.ChartUpdate = 'CONTINUOUS';
+    chartObj.ActionLanguage = 'MATLAB';
+
+    %% Phase 3: Create chart-level output data
+    for i = 1:length(outputs)
+        d = Stateflow.Data(chartObj);
+        d.Name = [outputs{i} '_out'];
+        d.Scope = 'Output';
+        d.Props.Array.Size = '1';
+        d.DataType = 'double';
+    end
+
+    %% Phase 3b: Declare chart-level parameters for symbols used in transitions
+    %  Stateflow needs explicit data declarations for any variable used in
+    %  guards or actions that isn't a state (Mode.state) or built-in.
+    transitionSymbols = extract_transition_symbols(transitions, {modes.name});
+    paramNames = fieldnames(params);
+    for i = 1:length(transitionSymbols)
+        sym = transitionSymbols{i};
+        if ismember(sym, paramNames) && ~ismember(sym, inputNames)
+            d = Stateflow.Data(chartObj);
+            d.Name = sym;
+            d.Scope = 'Parameter';
+            d.Props.Array.Size = '1';
+            d.DataType = 'double';
+            fprintf('  Chart parameter: %s = %g\n', sym, params.(sym));
+        end
+    end
+
+    %% Phase 3c: Declare chart-level input data for time-varying signals
+    for i = 1:length(inputNames)
+        d = Stateflow.Data(chartObj);
+        d.Name = inputNames{i};
+        d.Scope = 'Input';
+        d.Props.Array.Size = '1';
+        d.DataType = 'double';
+        d.Port = i;
+        fprintf('  Chart input: %s (port %d)\n', inputNames{i}, i);
+    end
+
+    %% Phase 4: Create SimulinkBasedStates and copy dynamics
+    stateObjs = containers.Map();  % name -> SimulinkBasedState object
+    xSpacing = 280;
+    for i = 1:length(modes)
+        m = modes(i);
+
+        % Create SimulinkBasedState
+        sbs = Stateflow.SimulinkBasedState(chartObj);
+        sbs.Name = m.name;
+        sbs.Position = [30 + (i-1)*xSpacing, 30, 230, 180];
+        stateObjs(m.name) = sbs;
+
+        statePath = [chartPath '/' m.name];
+
+        if ~isempty(tempModels{i})
+            % Copy blocks from odeBuilder temp model into SimulinkBasedState
+            copy_blocks_to_state(tempModels{i}, statePath);
+
+            % Name integrator states for remote access and set ICs
+            integrators = find_system(statePath, 'SearchDepth', 1, 'BlockType', 'Integrator');
+            icFields = fieldnames(m.ic);
+            for j = 1:length(integrators)
+                intName = get_param(integrators{j}, 'Name');
+                % Match integrator to IC by name (strip trailing digit from odeBuilder naming: v1 -> v)
+                matchedIC = match_integrator_to_ic(intName, icFields);
+                if ~isempty(matchedIC)
+                    set_param(integrators{j}, 'ContinuousStateAttributes', sprintf('''%s''', matchedIC));
+                    set_param(integrators{j}, 'InitialCondition', num2str(m.ic.(matchedIC)));
+                    fprintf('    State "%s.%s": IC = %g\n', m.name, matchedIC, m.ic.(matchedIC));
+                end
+            end
+
+            % Replace Constant blocks for input variables with Inport blocks
+            replace_constants_with_inports(statePath, inputNames);
+        end
+
+        % Wire outputs: for each chart output that matches a block in this state, add outport
+        wire_state_outputs(statePath, outputs);
+
+        fprintf('  State "%s" created and populated\n', m.name);
+    end
+
+    %% Phase 5: Add transitions
+    %  Auto-create a default transition if the caller didn't provide one.
+    %  A Stateflow chart MUST have a default transition or simulation fails.
+    hasDefault = false;
+    for i = 1:length(transitions)
+        if isempty(transitions(i).source)
+            hasDefault = true;
+            break;
+        end
+    end
+    if ~hasDefault
+        t = Stateflow.Transition(chartObj);
+        t.Destination = stateObjs(modes(1).name);
+        t.DestinationOClock = 0;
+        fprintf('  Transition: (auto-default) -> %s\n', modes(1).name);
+    end
+
+    for i = 1:length(transitions)
+        tr = transitions(i);
+        t = Stateflow.Transition(chartObj);
+
+        if ~isempty(tr.source)
+            t.Source = stateObjs(tr.source);
+        end
+        t.Destination = stateObjs(tr.destination);
+
+        % Build label string: [guard]{action}
+        label = '';
+        if ~isempty(tr.guard)
+            label = ['[' tr.guard ']'];
+        end
+        if ~isempty(tr.action)
+            label = [label '{' tr.action '}'];
+        end
+        t.LabelString = label;
+
+        % Position transitions to avoid overlaps
+        if isempty(tr.source)
+            t.DestinationOClock = 0;  % default: top
+            fprintf('  Transition: (default) -> %s\n', tr.destination);
+        elseif strcmp(tr.source, tr.destination)
+            t.SourceOClock = 6;       % self-loop: bottom
+            t.DestinationOClock = 8;
+            fprintf('  Transition: %s -> %s (self)\n', tr.source, tr.destination);
+        else
+            % Determine clock positions based on relative positions
+            srcIdx = find(strcmp({modes.name}, tr.source));
+            dstIdx = find(strcmp({modes.name}, tr.destination));
+            if dstIdx > srcIdx
+                t.SourceOClock = 3;      % right
+                t.DestinationOClock = 9; % left
+            else
+                t.SourceOClock = 9;
+                t.DestinationOClock = 3;
+            end
+            fprintf('  Transition: %s -> %s\n', tr.source, tr.destination);
+        end
+    end
+
+    %% Phase 6: Add logging (ToWorkspace blocks outside chart)
+    for i = 1:length(outputs)
+        twsName = ['log_' outputs{i}];
+        add_block('simulink/Sinks/To Workspace', [mdl '/' twsName], ...
+            'VariableName', [outputs{i} '_log'], 'SaveFormat', 'Timeseries');
+        add_line(mdl, [chartName '/' num2str(i)], [twsName '/1'], 'autorouting', 'smart');
+    end
+
+    %% Phase 7: Configure solver and save
+    set_param(mdl, 'StopTime', stopTime);
+    set_param(mdl, 'SolverType', 'Variable-step', 'Solver', solver);
+    if ~strcmp(maxStep, 'auto')
+        set_param(mdl, 'MaxStep', maxStep);
+    end
+
+    %% Phase 7b: Write InitFcn so model runs standalone (Play button)
+    initLines = {};
+    initLines{end+1} = sprintf('%% InitFcn for %s (auto-generated by odeBuilder_cps)', mdl);
+    for i = 1:length(paramNames)
+        v = params.(paramNames{i});
+        if isinteger(v) || (isnumeric(v) && mod(v,1) == 0 && abs(v) < 1e6)
+            initLines{end+1} = sprintf('%s = %d;', paramNames{i}, v);
+        else
+            initLines{end+1} = sprintf('%s = %g;', paramNames{i}, v);
+        end
+    end
+    set_param(mdl, 'InitFcn', strjoin(initLines, newline));
+    fprintf('  InitFcn: %d parameters written\n', length(paramNames));
+
+    Simulink.BlockDiagram.arrangeSystem(mdl);
+    save_system(mdl);
+
+    %% Cleanup temp models
+    for i = 1:length(tempModels)
+        if ~isempty(tempModels{i})
+            close_system(tempModels{i}, 0);
+        end
+    end
+
+    fprintf('=== odeBuilder_cps: %s built successfully ===\n', mdl);
+end
+
+%% ========== Helper Functions ==========
+
+function copy_blocks_to_state(srcModel, targetPath)
+%COPY_BLOCKS_TO_STATE  Copy all blocks and lines from srcModel into a SimulinkBasedState.
+    % Copy blocks
+    srcBlocks = find_system(srcModel, 'SearchDepth', 1, 'Type', 'block');
+    for i = 1:length(srcBlocks)
+        bname = get_param(srcBlocks{i}, 'Name');
+        try
+            add_block(srcBlocks{i}, [targetPath '/' bname]);
+        catch
+            % Skip if block already exists (e.g., name collision)
+        end
+    end
+
+    % Copy lines
+    srcLines = find_system(srcModel, 'FindAll', 'on', 'SearchDepth', 1, 'Type', 'line');
+    for i = 1:length(srcLines)
+        lh = srcLines(i);
+        srcPort = get_param(lh, 'SrcPortHandle');
+        dstPorts = get_param(lh, 'DstPortHandle');
+        srcBlkName = get_param(get_param(srcPort, 'Parent'), 'Name');
+        srcPortNum = get_param(srcPort, 'PortNumber');
+
+        for j = 1:length(dstPorts)
+            dstBlkName = get_param(get_param(dstPorts(j), 'Parent'), 'Name');
+            dstPortNum = get_param(dstPorts(j), 'PortNumber');
+            try
+                add_line(targetPath, ...
+                    sprintf('%s/%d', srcBlkName, srcPortNum), ...
+                    sprintf('%s/%d', dstBlkName, dstPortNum), ...
+                    'autorouting', 'smart');
+            catch
+                % Skip if line already exists
+            end
+        end
+    end
+end
+
+function matchedIC = match_integrator_to_ic(intName, icFields)
+%MATCH_INTEGRATOR_TO_IC  Match an integrator block name to an IC field.
+%   odeBuilder names integrators '<state>1' (e.g., 'v1' for state 'v').
+%   Try exact match first, then strip trailing digits.
+    matchedIC = '';
+    % Exact match
+    if ismember(intName, icFields)
+        matchedIC = intName;
+        return;
+    end
+    % Strip trailing digits
+    baseName = regexprep(intName, '\d+$', '');
+    if ismember(baseName, icFields)
+        matchedIC = baseName;
+        return;
+    end
+    % Try lowercase
+    for k = 1:length(icFields)
+        if strcmpi(intName, icFields{k}) || strcmpi(baseName, icFields{k})
+            matchedIC = icFields{k};
+            return;
+        end
+    end
+end
+
+function wire_state_outputs(statePath, outputs)
+%WIRE_STATE_OUTPUTS  Wire integrator outputs to chart outports inside a SimulinkBasedState.
+%   For each output name, find the matching integrator and wire to the
+%   corresponding outport (auto-created by SimulinkBasedState from chart data).
+    existingOutports = find_system(statePath, 'SearchDepth', 1, 'BlockType', 'Outport');
+    integrators = find_system(statePath, 'SearchDepth', 1, 'BlockType', 'Integrator');
+
+    for i = 1:length(outputs)
+        outName = [outputs{i} '_out'];
+        % Find the outport
+        outBlk = '';
+        for j = 1:length(existingOutports)
+            if strcmp(get_param(existingOutports{j}, 'Name'), outName)
+                outBlk = existingOutports{j};
+                break;
+            end
+        end
+        if isempty(outBlk), continue; end
+
+        % Find the matching integrator
+        for j = 1:length(integrators)
+            intName = get_param(integrators{j}, 'Name');
+            baseName = regexprep(intName, '\d+$', '');
+            if strcmp(intName, outputs{i}) || strcmp(baseName, outputs{i})
+                try
+                    add_line(statePath, [intName '/1'], [outName '/1'], 'autorouting', 'smart');
+                catch ME
+                    builderConfig('warn', sprintf('CPS output wire failed %s->%s: %s', intName, outName, ME.message));
+                end
+                break;
+            end
+        end
+    end
+
+    % For static modes (no integrators), wire any existing Constant blocks
+    % that match output names
+    if isempty(integrators)
+        constants = find_system(statePath, 'SearchDepth', 1, 'BlockType', 'Constant');
+        for i = 1:length(existingOutports)
+            opName = get_param(existingOutports{i}, 'Name');
+            % Try to find a constant to wire
+            if i <= length(constants)
+                cName = get_param(constants{i}, 'Name');
+                try
+                    add_line(statePath, [cName '/1'], [opName '/1'], 'autorouting', 'smart');
+                catch ME
+                    builderConfig('warn', sprintf('CPS constant wire failed %s->%s: %s', cName, opName, ME.message));
+                end
+            end
+        end
+    end
+end
+
+function symbols = extract_transition_symbols(transitions, modeNames)
+%EXTRACT_TRANSITION_SYMBOLS  Find parameter names used in transition guards/actions.
+%   Extracts all MATLAB identifiers from guard and action strings, then removes
+%   known non-parameters: mode names, state accessors (Mode.state), built-in
+%   functions, and numeric literals.
+    allText = '';
+    for i = 1:length(transitions)
+        allText = [allText ' ' transitions(i).guard ' ' transitions(i).action]; %#ok<AGROW>
+    end
+
+    % Extract all identifiers
+    tokens = regexp(allText, '[A-Za-z_]\w*', 'match');
+    tokens = unique(tokens);
+
+    % Remove mode names
+    tokens = setdiff(tokens, modeNames);
+
+    % Remove MATLAB built-ins and common functions used in guards
+    builtins = {'abs', 'max', 'min', 'sqrt', 'sin', 'cos', 'tan', 'exp', 'log', ...
+                'true', 'false', 'pi', 'inf', 'nan', 'end'};
+    tokens = setdiff(tokens, builtins);
+
+    % Remove state accessor suffixes (e.g., 'we' from 'Slipping.we' is a state, not a param)
+    stateNames = {};
+    for i = 1:length(transitions)
+        % Find patterns like ModeName.stateName
+        matches = regexp([transitions(i).guard ' ' transitions(i).action], ...
+            '(\w+)\.(\w+)', 'tokens');
+        for j = 1:length(matches)
+            stateNames{end+1} = matches{j}{2}; %#ok<AGROW>
+        end
+    end
+    tokens = setdiff(tokens, unique(stateNames));
+
+    symbols = tokens(:)';
+end
+
+function val = getfield_default(s, field, default)
+%GETFIELD_DEFAULT  Get struct field or return default if missing.
+    if isfield(s, field)
+        val = s.(field);
+    else
+        val = default;
+    end
+end
+
+function replace_constants_with_inports(statePath, inputNames)
+%REPLACE_CONSTANTS_WITH_INPORTS  Swap Constant blocks for Inport blocks.
+%   For each variable name in inputNames, find the matching Constant block
+%   inside statePath, delete it, and add an Inport block with the correct
+%   port number so it connects to the chart-level input signal.
+    for k = 1:length(inputNames)
+        varName = inputNames{k};
+        constBlocks = find_system(statePath, 'SearchDepth', 1, ...
+            'BlockType', 'Constant', 'Name', varName);
+        for c = 1:length(constBlocks)
+            blk = constBlocks{c};
+            pos = get_param(blk, 'Position');
+            ph = get_param(blk, 'PortHandles');
+
+            % Get the output line and its destinations
+            lineH = get_param(ph.Outport(1), 'Line');
+            if lineH == -1
+                delete_block(blk);
+                continue;
+            end
+            dstPorts = get_param(lineH, 'DstPortHandle');
+
+            % Delete all lines from this block
+            delete_line(lineH);
+
+            % Delete the Constant block
+            delete_block(blk);
+
+            % Add Inport block with same name and position
+            inpBlk = [statePath '/' varName];
+            add_block('built-in/Inport', inpBlk, ...
+                'Position', pos, 'Port', num2str(k));
+
+            % Reconnect to original destinations
+            newPH = get_param(inpBlk, 'PortHandles');
+            for j = 1:length(dstPorts)
+                add_line(statePath, newPH.Outport(1), dstPorts(j), ...
+                    'autorouting', 'smart');
+            end
+            fprintf('    Replaced %s/%s with Inport (port %d)\n', ...
+                statePath, varName, k);
+        end
+    end
+end

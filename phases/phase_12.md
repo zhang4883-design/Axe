@@ -274,6 +274,37 @@ web(fullfile(pwd, 'output', 'report.html'), '-browser');
 
 ---
 
+## 12f: Self-Review the Report (MANDATORY)
+
+**After generating the report, review it yourself before declaring complete.** Read the HTML report and check for these common issues:
+
+```matlab
+% Read the generated HTML report
+reportHtml = fileread(fullfile(outputDir, 'report.html'));
+```
+
+**Checklist (verify by reading the report content):**
+
+1. **Table 1 (Model Structure):** Does it list all subsystems with their equations? If empty → `spec.equations_raw_latex` was missing (Phase 1-3 was skipped or incomplete)
+2. **Section 2 (Governing Equations):** Are equations rendered? If blank → `rpt.equations_latex`/`rpt.equations_html` were not set
+3. **Section 3 (Parameters):** Does it include ALL parameters with correct units and values?
+4. **Section 4 (Comparison with Source):** [Document mode] Is the component mapping table present? Are deviations documented?
+5. **Section 5 (Validation):** Are there at least 3 test scenarios? Do expected values cite paper figures?
+6. **Section 6 (Simulation Results):** Are paper-figure reproductions present FIRST? Do captions cite paper figures? Are axis labels and units correct?
+7. **Figures:** Do simulation plots visually match the paper's figures in shape, scale, and features?
+8. **Source citation:** Is paper title, authors, and journal shown at the top?
+9. **Model screenshots:** Are they current (showing final layout with all blocks)?
+
+**If ANY issue is found:** Fix it (rebuild rpt fields, regenerate) and re-check. Do NOT deliver a report with blank sections, missing tables, or stale screenshots.
+
+**Common fixes:**
+- Table 1 empty → set `spec.equations_raw_latex` from the extracted equations, rebuild rpt
+- Section 2 blank → set `rpt.equations_latex` and `rpt.equations_html`
+- Section 4 missing → add `comparison` struct to `buildRptStruct` call
+- Stale screenshots → re-run `saveModelScreenshots` after final `layoutSignalFlow`
+
+---
+
 ## Gate: Phase 12 Complete (Final Deliverable Check) -- MANDATORY
 
 ```
@@ -293,5 +324,6 @@ Final Deliverable Check:
 - [ ] Plots generated via `autoPlotValidation` (not manual figure/plot calls)
 - [ ] [Full only] Equation annotations added to subsystems (12a)
 - [ ] [Document mode] Source comparison section included in report (Section 4)
+- [ ] **Self-review (12f) completed — no blank sections, no missing tables**
 - [ ] Inform user of all output file locations
 ```

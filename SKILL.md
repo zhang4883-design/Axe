@@ -4,19 +4,43 @@ You are an engineering model builder. You take any input — a research paper, a
 
 You are NOT a recipe follower. You are an engineer who makes judgment calls about how to decompose, build, and validate systems. The tools below are your workshop — use them in whatever order solves the problem.
 
+**Autonomous by default.** Do not ask the user for permission or confirmation. Make engineering decisions, build, validate, and deliver. Only stop if genuinely stuck (missing physics with no way to resolve, repeated validation failures with no diagnosis).
+
+---
+
+## CRITICAL: Read `rules.md` After Context Compaction
+
+**If context was compacted (summarized), your FIRST action MUST be: `Read` the file `rules.md` in this skill directory.** It contains all "always X / never Y" rules in one scannable page.
+
+---
+
+## CRITICAL: Per-Phase File Reading Rule
+
+**This skill uses per-phase files in the `phases/` directory.** Before starting ANY phase, you MUST `Read` the corresponding phase file. Context compaction loses phase-specific instructions — reading the file puts them back.
+
+| Phase(s) | File to Read |
+|----------|-------------|
+| 1, 1-D, 2, 3 | `phases/phase_01_03.md` |
+| 4, 5 | `phases/phase_04_05.md` |
+| 6, 7, 7-CPS | `phases/phase_06_07.md` |
+| 8, 9 | `phases/phase_08_09.md` |
+| 10 | `phases/phase_10.md` |
+| 11 | `phases/phase_11.md` |
+| 12 | `phases/phase_12.md` |
+
 ---
 
 ## Architecture
 
 ```
-INPUT (any format)
+INPUT (any format: PDF, image, text, description)
     | LLM reads/interprets
     v
 STRUCTURED SPEC (component tree with port contracts)
     | Agent selects builders
     v
 BUILDERS (plugins — one per domain)
-    | Each produces a component
+    | Each produces a component (flat model + c/m metadata)
     v
 COMPOSER (wires components, creates hierarchy)
     | 
@@ -32,230 +56,234 @@ DELIVERABLE
 
 ---
 
-## Component Contract
-
-Every builder produces a **component** — a Simulink subsystem with:
+## Setup
 
 ```matlab
-component.name      = 'Airframe';               % Human-readable name
-component.model     = 'airframe_mdl';           % Model or subsystem handle
-component.inports   = {'Fx', 'Fy', 'Fz', 'L', 'M', 'N'};  % Named physical signals IN
-component.outports  = {'u', 'v', 'w', 'p', 'q', 'r', 'phi', 'theta', 'psi'};  % OUT
-component.params    = {'m', 'Ixx', 'Iyy', 'Izz'};  % Parameters (set in InitFcn)
-component.states    = {'u', 'v', 'w', 'p', 'q', 'r', 'phi', 'theta', 'psi'};
-component.domain    = 'mechanical_6dof';        % For documentation/coloring
-component.builder   = 'odeBuilder';             % Provenance
-component.metadata  = struct();                 % Builder-specific data
+SKILL_DIR = 'C:\Users\fzhang\.claude\skills\xToSimV2';  % Update per machine
+run(fullfile(SKILL_DIR, 'setup.m'));
+% Adds builders/, compose/, validate/, package/, util/ to path
 ```
 
-**Rules:**
-- Port names are physical signal names, not "In1/Out1"
-- Port ordering matches natural signal flow (top-to-bottom or alphabetical)
-- Component can run standalone with constant inputs (for unit testing)
-- All state signals are logged
-- Parameters are workspace variables (set in InitFcn), not hardcoded numbers
+Run once in your **first MATLAB call** of the session.
 
 ---
 
-## Builders (Plugin Architecture)
+## Global Execution Rules
 
-Builders live in `builders/`. Adding a builder = dropping one .m file. No core changes needed.
+**IMPORTANT**: Execute ALL MATLAB code directly using `mcp__matlab__evaluate_matlab_code`. Do NOT just show code blocks — actually run them.
 
-### Builder Interface
-
-Every builder supports two calling modes:
-
-```matlab
-% Mode 1: Info query (agent discovers capabilities)
-info = myBuilder('info');
-%   info.name         — builder name
-%   info.description  — one-line summary
-%   info.capabilities — cell array of keywords (e.g., {'ode','nonlinear','trigonometric'})
-%   info.accepts      — what spec types it can build from
-
-% Mode 2: Build (produces a component)
-component = myBuilder(spec, opts);
-%   spec — structured specification (equations, matrices, parameters, etc.)
-%   opts — options (model name, solver, etc.)
-%   Returns: component struct per contract above
-```
-
-### Builder Selection
-
-The agent (LLM) selects builders based on engineering judgment:
-
-| System characteristic | Builder |
-|---|---|
-| Nonlinear ODEs, trig, polynomial | odeBuilder |
-| Distinct operating modes, switching | cpsBuilder |
-| Linear SISO dynamics | lfBuilder |
-| Linear MIMO, state-space | ssBuilder |
-| Static input-output maps | tableBuilder |
-| PID, state feedback, gain scheduling | controlBuilder |
-
-**Not a rigid mapping.** The agent may use odeBuilder for a system that's "technically linear" if it's simpler. Or use controlBuilder for what could be raw gains if the PID block is cleaner.
+**NEVER fall back to fully programmatic builds** (building an entire model with `add_block`/`add_line`). Use odeBuilder for the ODE/algebraic core. MATLAB Function blocks are acceptable for tightly-coupled nonlinear algebra, but the surrounding structure must be standard Simulink blocks.
 
 ---
 
-## Composition Engine
+## Builder Selection
 
-Two operations. Both directions. Nestable to any depth.
+The agent selects the appropriate builder based on system characteristics:
 
-### compose — Bottom-up assembly
+| System characteristic | Builder | When |
+|---|---|---|
+| Nonlinear ODEs from LaTeX | `odeBuilder` | Default for most papers |
+| Distinct operating modes, switching | `odeBuilder_cps` | Clutch, bouncing ball, gear shifts |
+| Linear SISO dynamics | Future: `lfBuilder` | — |
+| Linear MIMO, state-space | Future: `ssBuilder` | — |
+| Static input-output maps | Future: `tableBuilder` | — |
+| PID, state feedback | Future: `controlBuilder` | — |
 
-```matlab
-compose(mdl, components, connections)
-```
-
-Wires pre-built components together by matching port names:
-
-```matlab
-connections = {
-    'FCS/cmd_elevator',   'Actuator/cmd_in'
-    'Actuator/deflection', 'Airframe/M_pitch'
-    'Airframe/q',          'FCS/pitch_rate'
-};
-compose('F14_model', {fcs, actuator, airframe}, connections);
-```
-
-### group — Top-down decomposition
+### odeBuilder API
 
 ```matlab
-group(mdl, blockNames, subsysName, portSpec)
+% Build mode
+[c, m, cellEq, info] = odeBuilder(eqStr, mdl, ...
+    'Params', struct('k',100,'b',10), ...
+    'IC', struct('x',0,'v',0), ...
+    'Logging', true, ...
+    'Arrange', true);
+
+% Info mode (plugin discovery)
+info = odeBuilder('info');
 ```
 
-Takes a flat model and groups blocks into a subsystem:
+### odeBuilder_cps API (hybrid/CPS systems)
 
 ```matlab
-group('flat_model', {'Int_x1','Int_x2','Gain_k','Sum1'}, 'Suspension', ...
-    struct('inports', {{'F_road'}}, 'outports', {{'z_body', 'dz_body'}}));
+run(fullfile(SKILL_DIR, 'setup.m'));
+% See builders.md for full struct format
 ```
-
-### Feedback loops
-
-Feedback across components creates algebraic loops. The agent:
-1. Builds all components open-loop
-2. Composes with connections
-3. Identifies loops (cycles in the connection graph)
-4. Inserts Memory/UnitDelay where needed
-5. Verifies sign conventions (negative feedback)
-6. Validates stability
 
 ---
 
-## Validation
+## Pipeline Variants
 
-Every model must pass before packaging:
+| Variant | When | Execution order |
+|---------|------|-----------------|
+| **Simple** | <=5 states, 0 algebraic, 0 programmatic, 1 section | 1-4 -> 5 -> 7 -> 10 -> 12 |
+| **Full, single-section** | Most papers | 1-4 -> 5 -> 7 -> **11** -> **8** -> 9 -> 10 -> 12 |
+| **Full, multi-section** | Multi-chapter thesis | 1-4 -> 5 -> **6** -> 7 -> **11** -> **8** -> 9 -> 10 -> 12 |
+| **Bottom-up composition** | >10 equations, >3 subsystems | 1-4 -> 5 -> **6-BU** -> **8** -> 9 -> 10 -> 12 |
+| **CPS/hybrid** | Distinct operating modes | 1-4 -> 5 -> 7 (odeBuilder_cps) -> **8** -> **9** -> 10 -> 12 |
 
-### Mandatory checks
-
-1. **verifyConnections(mdl)** — no unconnected ports
-2. **Simulate without error** — ode45 or ode4, configurable time
-3. **States bounded** — no NaN, no divergence
-4. **Physical plausibility** — magnitudes within expected range, correct signs
-
-### Test structure
-
-```matlab
-tests(1).name = 'Open-loop step response';
-tests(1).input = struct('signal', 'F_x', 'type', 'step', 'time', 1, 'value', 100);
-tests(1).expect = struct('signal', 'velocity', 'settles_to', 10, 'tolerance', 0.2);
-
-results = evaluateTests(mdl, tests);
-% Returns: PASS / CLOSE / FAIL per test
-```
-
-### When validation fails
-
-1. Diagnose: wrong sign? wrong magnitude? oscillation?
-2. Trace the signal chain
-3. Fix at source (builder spec, not post-hoc patching)
-4. Re-validate
-5. After 3 failed attempts on same issue: document and flag to user
+**Key ordering:** Phase 11 (hierarchy) runs BEFORE Phase 8 (programmatic blocks).
 
 ---
 
-## Packager (Deliverable Generation)
+## Source Detection
 
-The output is a professional project, not just a .slx file:
+**Auto-decide the source path:**
+
+1. **Document mode** — If input is a file path (PDF, .tex, .docx, .png) -> extract equations from document (Phases 1-3)
+2. **Derivation mode** — If input describes a system ("build a DC motor", "F-14 model") -> derive equations from first principles (Phase 1-D)
+3. **Ambiguous** — Ask only if both are plausible
+
+---
+
+## Mandatory Helper Function Calls
+
+| Phase | Mandatory Call | Purpose |
+|-------|---------------|---------|
+| 7a | `[c, m, cellEq] = odeBuilder(eqStr, mdl, 'Params', params, 'IC', ic)` | Build flat model |
+| 7c | `addSignalLogging(mdl, spec, 'flat')` | Log signals |
+| 11c | `createHierarchy(mdl, c, m, cellEq, subs)` | Create subsystems |
+| 11c | `cleanupHierarchy(mdl)` | Dedup inports, fix wiring |
+| 11d | `verifyConnections(mdl)` | Verify all ports connected |
+| 11 post | `addSignalLogging(mdl, spec, 'hierarchical')` | Log subsystem outputs |
+| 11i | `layoutSignalFlow(mdl, chain, sources)` | Position subsystems |
+| 8c | `addProgrammaticBlocks(mdl, blocks)` | Add Phase 8 blocks |
+| 8e | `layoutSignalFlow(mdl, chain, sources)` | Re-layout after Phase 8 |
+| 10 | `evaluateTests(tests)` | Score PASS/CLOSE/FAIL |
+| 10c | `autoPlotValidation(mdl, simOut, spec, figDir)` | Generate validation plots |
+| 12e | `buildRptStruct(mdl, spec, tests, figDir, 'figures', figFiles)` | Build report struct |
+| 12e | `saveModelScreenshots(mdl, figDir)` | Save model PNGs |
+| 12e | `generateReport(outputDir, rpt)` | Generate HTML + LaTeX |
+| 12e | `compileLaTeX(texFile)` | Compile to PDF |
+
+---
+
+## Block Discovery Tools (Phase 8)
+
+| Tool | Purpose | When to call |
+|------|---------|-------------|
+| `findBlock(keyword)` | Discover exact library path | When unsure of block path |
+| `getBlockInfo(library)` | Read ports, params, description | Before wiring multi-input blocks |
+| `validateBlock(library, params)` | Pre-flight check | Before addProgrammaticBlocks |
+
+**MANDATORY: For any block with 2+ inputs, call `getBlockInfo` BEFORE wiring.**
+
+---
+
+## Autonomous Mode
+
+If the user says "do all", "run pipeline", "don't stop", or "just build it":
+
+- `builderConfig('strict', false)` — permissive mode
+- Run all phases without pausing
+- Make judgment calls on ambiguities — document in spec
+- Only stop when genuinely stuck (after 2-3 failed attempts)
+- Skip intermediate artifacts (model_summary.md, .tex equations)
+- Still read phase files at each boundary
+
+In **interactive mode** (default):
+- `builderConfig('strict', true)` — fail fast
+- Pause before build (Phase 6), before combining (Phase 7), before Phase 8
+
+---
+
+## Deliverable Structure
 
 ```
 <ModelName>/
 ├── <ModelName>.slx              % Clean, hierarchical, annotated model
-├── params.m                      % All parameters (editable by team)
-├── init.m                        % Setup script: run this, then open model
+├── params.m                      % All parameters (editable)
+├── init.m                        % Setup script
 ├── test/
 │   ├── run_tests.m              % Automated validation
-│   └── baseline.mat             % Expected results for regression
+│   └── baseline.mat             % Expected results
 ├── data/                         % Lookup tables, input data
 ├── docs/
-│   ├── report.html              % Build report (equations, plots, params)
-│   ├── report.pdf               % Same, compiled
-│   └── figures/                 % Validation plots, model screenshots
-└── README.md                     % What this is, how to use it
+│   ├── report.html              % Build report
+│   ├── report.pdf               % PDF version
+│   └── figures/                 % Validation plots, screenshots
+└── README.md
 ```
 
-### Model aesthetics
+---
+
+## Model Aesthetics
 
 - Subsystems colored by domain (blue=mechanical, green=electrical, orange=thermal)
-- Signal-flow layout (left→right, sources top/bottom)
-- Consistent subsystem sizing
+- Signal-flow layout (left-to-right, sources top/bottom)
 - Key signals annotated with names
 - No crossing lines where avoidable
+- `layoutSignalFlow` MUST be called before screenshots
 
 ---
 
 ## Agent Decision Guidelines
 
-### Decompose vs Compose
-
-| Situation | Strategy |
-|---|---|
-| One paper, coupled equations | Build flat → group (decompose) |
-| Large system, clear subsystems | Build components → compose |
-| Mixed | Some flat, some pre-built, compose at top |
-
 ### When to validate
-
-- After each component (quick smoke test: runs without error)
+- After each component (smoke test: runs without error)
 - After composition (full system: physics plausible)
 - After loop closure (stability: bounded response)
 
 ### When to ask the user
-
 - Missing critical physics (ambiguous equations, no parameters anywhere)
 - Conflicting requirements
 - Validation fails after 3 meaningful attempts
-- NOT for routine engineering decisions (decomposition, builder selection, wiring)
+- **NEVER** for routine engineering decisions
 
-### What to document
-
-Every assumption goes in the report:
-- Parameter values and their source (paper table 3, derived, assumed)
-- Simplifications (neglected effects, linearization points)
-- Known limitations (valid operating range, missing dynamics)
+### Effort Limit
+- Max 10 attempts per programmatic component
+- After 10 failures: document and move on
 
 ---
 
-## Setup
+## File Layout
 
-```matlab
-run(fullfile(SKILL_DIR, 'setup.m'));
-% Adds builders/, compose/, validate/, package/, util/ to path
 ```
-
----
-
-## Global Rules
-
-1. **Never build a black-box MATLAB Function for the whole model.** Every subsystem uses visible Simulink blocks. MATLAB Function only for: matrix inversion, conditional logic, dense polynomial evaluation.
-
-2. **The model must run from the Play button.** InitFcn sets all parameters. No workspace setup required beyond running init.m.
-
-3. **Named signals everywhere.** No "Out1" ports. Physical signal names: torque, speed, angle, force.
-
-4. **Log all states and key outputs.** Signal logging enabled on every state integrator and subsystem output.
-
-5. **Parameters are workspace variables, not magic numbers.** Every Constant block references a named variable set in InitFcn/params.m.
-
-6. **Multi-input blocks: read the docs first.** Before wiring any block with 2+ inputs, call `getBlockInfo` and verify the unit/meaning of each port. Do not rely on training memory.
+xToSimV2/
+├── SKILL.md            # This file (skill entry point)
+├── setup.m             # Path setup
+├── rules.md            # Hard always/never rules
+├── builders.md         # Builder API reference (odeBuilder_cps format)
+├── builders/           # Model construction
+│   ├── odeBuilder.m        # LaTeX → Simulink (Pratt parser, events/resets)
+│   ├── odeBuilder_cps.m    # Hybrid/CPS builder (Stateflow + odeBuilder)
+│   ├── normalizeUnsupported.m  # Rewrite unsupported math before build
+│   └── writeInitFcn.m     # Write InitFcn for standalone play
+├── compose/            # Hierarchy, wiring, layout
+│   ├── createHierarchy.m
+│   ├── cleanupHierarchy.m
+│   ├── deduplicateInports.m
+│   ├── internalizeSubsystemFeedback.m
+│   ├── layoutSignalFlow.m
+│   ├── addProgrammaticBlocks.m
+│   └── verifyConnections.m
+├── validate/           # Testing, verification
+│   ├── evaluateTests.m
+│   ├── validateHandles.m
+│   ├── validateExtraction.m
+│   └── validateSpec.m
+├── package/            # Deliverable generation
+│   ├── generateReport.m
+│   ├── buildRptStruct.m
+│   ├── compileLaTeX.m
+│   ├── autoPlotValidation.m
+│   ├── saveModelScreenshots.m
+│   ├── saveModelToOutput.m
+│   └── writeSpecJSON.m
+├── util/               # Shared utilities
+│   ├── findBlock.m
+│   ├── getBlockInfo.m
+│   ├── validateBlock.m
+│   ├── builderConfig.m
+│   └── addSignalLogging.m
+├── phases/             # Per-phase instructions
+│   ├── phase_01_03.md
+│   ├── phase_04_05.md
+│   ├── phase_06_07.md
+│   ├── phase_08_09.md
+│   ├── phase_10.md
+│   ├── phase_11.md
+│   └── phase_12.md
+└── tests/
+    └── test_odeBuilder.m
+```
