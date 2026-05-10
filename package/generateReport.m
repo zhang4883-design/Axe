@@ -138,11 +138,22 @@ if isfield(rpt, 'model_structure') && ~isempty(rpt.model_structure)
         for i = 1:numel(ms), ms(i).domain = ms(i).function_desc; end
         ms = rmfield(ms, 'function_desc');
     end
+    % .function -> .domain (common LLM alias)
+    if isfield(ms, 'function') && ~isfield(ms, 'domain')
+        for i = 1:numel(ms), ms(i).domain = ms(i).function; end
+        ms = rmfield(ms, 'function');
+    end
+    % .report_ref -> .report_eq_ref (common LLM alias)
+    if isfield(ms, 'report_ref') && ~isfield(ms, 'report_eq_ref')
+        for i = 1:numel(ms), ms(i).report_eq_ref = ms(i).report_ref; end
+        ms = rmfield(ms, 'report_ref');
+    end
     % Ensure required fields exist
     if ~isfield(ms, 'name'),      [ms.name] = deal(''); end
     if ~isfield(ms, 'domain'),    [ms.domain] = deal(''); end
     if ~isfield(ms, 'equations'), [ms.equations] = deal(''); end
     if ~isfield(ms, 'source'),    [ms.source] = deal(''); end
+    if ~isfield(ms, 'report_eq_ref'), [ms.report_eq_ref] = deal(''); end
     rpt.model_structure = ms;
 end
 
@@ -554,7 +565,22 @@ end
 % Abstract
 t{end+1} = '\begin{abstract}';
 if isfield(rpt, 'abstract') && ~isempty(rpt.abstract)
-    t{end+1} = escTex(rpt.abstract);
+    absText = rpt.abstract;
+    if contains(absText, '&#') || contains(absText, '<sub>') || contains(absText, '<sup>')
+        % HTML content — convert to LaTeX
+        t{end+1} = htmlToLatex(absText);
+    elseif contains(absText, '\') && (contains(absText, '\lambda') || contains(absText, '\omega') || ...
+            contains(absText, '\dot') || contains(absText, '\theta') || contains(absText, '\sigma'))
+        % Contains raw LaTeX commands — wrap math sequences in $...$
+        % Match: \cmd followed by optional {braced} and/or _subscript/^superscript
+        absTeX = regexprep(absText, ...
+            '(\\[a-zA-Z]+(?:\{[^}]*\})?(?:[_^](?:\{[^}]*\}|[a-zA-Z0-9]))*)', ...
+            [char(0) '$1' char(0)]);  % use NUL as $ placeholder to avoid MATLAB regex issues
+        absTeX = strrep(absTeX, char(0), '$');
+        t{end+1} = absTeX;
+    else
+        t{end+1} = escTex(absText);
+    end
 end
 t{end+1} = '\end{abstract}';
 
@@ -688,7 +714,12 @@ if isfield(rpt, 'figures') && ~isempty(rpt.figures)
             [~, fname, fext] = fileparts(fig.path);
             t{end+1} = '\begin{figure}[h]\centering';
             t{end+1} = sprintf('\\includegraphics[width=0.9\\textwidth]{figures/%s%s}', fname, fext);
-            t{end+1} = sprintf('\\caption{%s}', escTex(fig.caption));
+            % Use htmlToLatex if caption contains HTML entities/tags, else escTex
+            if contains(fig.caption, '&#') || contains(fig.caption, '<sub>') || contains(fig.caption, '<sup>')
+                t{end+1} = sprintf('\\caption{%s}', htmlToLatex(fig.caption));
+            else
+                t{end+1} = sprintf('\\caption{%s}', escTex(fig.caption));
+            end
             t{end+1} = '\end{figure}';
         end
     end
@@ -749,6 +780,162 @@ function s = escTex(s)
     s = strrep(s, '~', '\textasciitilde{}');
     s = strrep(s, '^', '\textasciicircum{}');
     s = strrep(s, char(0), '\textbackslash{}');
+end
+
+% =========================================================================
+function s = htmlToLatex(s)
+%HTMLTOLATEX Convert HTML math content (entities, sub/sup tags) to LaTeX.
+%   Returns LaTeX with math portions wrapped in $...$. Used for fields that
+%   contain HTML formatting (model_structure.equations, figure captions).
+    if isempty(s), return; end
+    % Split into math tokens and text tokens, then reassemble with $...$
+    % Strategy: convert HTML->LaTeX commands first, then find+wrap math spans
+
+    % FIRST: Handle combining dot (&#775;) AFTER Greek letters as \dot{Greek}
+    s = strrep(s, '&#955;&#775;', char(1));  % placeholder for \dot{\lambda}
+    s = strrep(s, '&#969;&#775;', char(2));  % placeholder for \dot{\omega}
+    s = strrep(s, '&#952;&#775;', char(3));  % placeholder for \dot{\theta}
+    s = strrep(s, '&#963;&#775;', char(4));  % placeholder for \dot{\sigma}
+    s = strrep(s, '&#945;&#775;', char(5));  % placeholder for \dot{\alpha}
+    s = strrep(s, '&#966;&#775;', char(6));  % placeholder for \dot{\phi}
+    s = strrep(s, '&#968;&#775;', char(7));  % placeholder for \dot{\psi}
+    s = strrep(s, '&#775;', char(8));        % standalone dot
+
+    % Greek letters (standalone)
+    s = strrep(s, '&#955;', char(11));  % lambda
+    s = strrep(s, '&#969;', char(12));  % omega
+    s = strrep(s, '&#952;', char(13));  % theta
+    s = strrep(s, '&#963;', char(14));  % sigma
+    s = strrep(s, '&#945;', char(15));  % alpha
+    s = strrep(s, '&#946;', char(16));  % beta
+    s = strrep(s, '&#947;', char(17));  % gamma
+    s = strrep(s, '&#948;', char(18));  % delta
+    s = strrep(s, '&#966;', char(19));  % phi
+    s = strrep(s, '&#968;', char(20));  % psi
+    s = strrep(s, '&#964;', char(21));  % tau
+    s = strrep(s, '&#960;', char(22));  % pi
+
+    % Named entities
+    s = strrep(s, '&minus;', '-');
+    s = strrep(s, '&times;', char(23));  % \times
+    s = strrep(s, '&plusmn;', char(24)); % \pm
+    s = strrep(s, '&le;', char(25));     % \le
+    s = strrep(s, '&ge;', char(26));     % \ge
+
+    % Sub/superscript tags -> markers
+    s = regexprep(s, '<sub>([^<]*)</sub>', [char(30) '$1' char(31)]);  % _{...}
+    s = regexprep(s, '<sup>([^<]*)</sup>', [char(28) '$1' char(29)]);  % ^{...}
+
+    % Strip remaining HTML tags
+    s = regexprep(s, '<br\s*/?>', ' ');
+    s = regexprep(s, '<[^>]+>', '');
+
+    % Remaining & that aren't HTML entities
+    s = strrep(s, '&amp;', '\&');
+    s = regexprep(s, '&(?!#)', '\&');
+
+    % Now rebuild: scan through and wrap math tokens in $...$
+    out = '';
+    i = 1;
+    n = length(s);
+    while i <= n
+        ch = s(i);
+        if ch <= char(31) || (i < n && (s(i+1) == char(30) || s(i+1) == char(28)))
+            % Start of math token — collect until we hit normal text
+            mathStr = '';
+            while i <= n && (s(i) <= char(31) || s(i) == '_' || s(i) == '^' || ...
+                    (isstrprop(s(i), 'alpha') && i < n && (s(i+1) == char(30) || s(i+1) == char(28))))
+                ch = s(i);
+                if ch <= char(31)
+                    mathStr = [mathStr, expandMathChar(ch)]; %#ok<AGROW>
+                    i = i + 1;
+                elseif isstrprop(ch, 'alpha') && i < n && (s(i+1) == char(30) || s(i+1) == char(28))
+                    % Letter followed by subscript/superscript marker
+                    mathStr = [mathStr, ch]; %#ok<AGROW>
+                    i = i + 1;
+                else
+                    break;
+                end
+                % Consume any immediately following sub/superscript
+                while i <= n && (s(i) == char(30) || s(i) == char(28))
+                    if s(i) == char(30)
+                        % subscript: char(30)...char(31)
+                        i = i + 1;
+                        subStr = '';
+                        while i <= n && s(i) ~= char(31)
+                            if s(i) <= char(31)
+                                subStr = [subStr, expandMathChar(s(i))]; %#ok<AGROW>
+                            else
+                                subStr = [subStr, s(i)]; %#ok<AGROW>
+                            end
+                            i = i + 1;
+                        end
+                        if i <= n, i = i + 1; end  % skip char(31)
+                        mathStr = [mathStr, '_{', subStr, '}']; %#ok<AGROW>
+                    elseif s(i) == char(28)
+                        % superscript: char(28)...char(29)
+                        i = i + 1;
+                        supStr = '';
+                        while i <= n && s(i) ~= char(29)
+                            if s(i) <= char(31)
+                                supStr = [supStr, expandMathChar(s(i))]; %#ok<AGROW>
+                            else
+                                supStr = [supStr, s(i)]; %#ok<AGROW>
+                            end
+                            i = i + 1;
+                        end
+                        if i <= n, i = i + 1; end  % skip char(29)
+                        mathStr = [mathStr, '^{', supStr, '}']; %#ok<AGROW>
+                    end
+                end
+            end
+            if ~isempty(mathStr)
+                out = [out, '$', mathStr, '$']; %#ok<AGROW>
+            end
+        else
+            % Normal text character
+            out = [out, ch]; %#ok<AGROW>
+            i = i + 1;
+        end
+    end
+    s = out;
+    % Collapse adjacent math modes: $...$$ ...$ -> $... ...$
+    s = strrep(s, '$$', '');
+    % Clean up whitespace
+    s = regexprep(s, '\s+', ' ');
+    s = strtrim(s);
+end
+
+% =========================================================================
+function tex = expandMathChar(ch)
+%EXPANDMATHCHAR Convert placeholder char to LaTeX command string.
+    switch ch
+        case char(1),  tex = '\dot{\lambda}';
+        case char(2),  tex = '\dot{\omega}';
+        case char(3),  tex = '\dot{\theta}';
+        case char(4),  tex = '\dot{\sigma}';
+        case char(5),  tex = '\dot{\alpha}';
+        case char(6),  tex = '\dot{\phi}';
+        case char(7),  tex = '\dot{\psi}';
+        case char(8),  tex = '\dot{}';
+        case char(11), tex = '\lambda';
+        case char(12), tex = '\omega';
+        case char(13), tex = '\theta';
+        case char(14), tex = '\sigma';
+        case char(15), tex = '\alpha';
+        case char(16), tex = '\beta';
+        case char(17), tex = '\gamma';
+        case char(18), tex = '\delta';
+        case char(19), tex = '\phi';
+        case char(20), tex = '\psi';
+        case char(21), tex = '\tau';
+        case char(22), tex = '\pi';
+        case char(23), tex = '\times ';
+        case char(24), tex = '\pm ';
+        case char(25), tex = '\le ';
+        case char(26), tex = '\ge ';
+        otherwise,     tex = '';
+    end
 end
 
 % =========================================================================
@@ -950,6 +1137,8 @@ end
 
 function lhs = extractLhsFromRaw(eqRaw)
 %EXTRACTLHSFROMRAW Extract LHS variable names from raw equation string.
+%   Handles both plain text ("x_dot = ...") and HTML-formatted strings
+%   ("&#955;&#775;<sub>ds</sub>, ...") that lack '=' signs.
     parts = strsplit(eqRaw, ';');
     vars = {};
     for k = 1:numel(parts)
@@ -961,9 +1150,19 @@ function lhs = extractLhsFromRaw(eqRaw)
         end
     end
     if isempty(vars)
-        lhs = escTex(eqRaw);
+        % If the string contains HTML entities/tags, convert to LaTeX
+        if contains(eqRaw, '&#') || contains(eqRaw, '<sub>') || contains(eqRaw, '<sup>')
+            lhs = htmlToLatex(eqRaw);
+        else
+            lhs = escTex(eqRaw);
+        end
     else
-        lhs = escTex(strjoin(vars, ', '));
+        joined = strjoin(vars, ', ');
+        if contains(joined, '&#') || contains(joined, '<sub>') || contains(joined, '<sup>')
+            lhs = htmlToLatex(joined);
+        else
+            lhs = escTex(joined);
+        end
     end
 end
 

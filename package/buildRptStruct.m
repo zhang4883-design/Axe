@@ -172,6 +172,19 @@ else
 end
 
 % =========================================================================
+% 10d. Validate photo != schematic (common LLM mistake)
+% =========================================================================
+if isfield(rpt, 'photo') && isstruct(rpt.photo) && isfield(rpt.photo, 'path') ...
+        && ischar(rpt.schematic) && ~isempty(rpt.schematic)
+    if strcmp(rpt.photo.path, rpt.schematic)
+        warning('buildRptStruct:photoEqualsSchematic', ...
+            ['rpt.photo and rpt.schematic point to the same file:\n  %s\n' ...
+             'photo = contextual cartoon/photo; schematic = technical FBD.\n' ...
+             'These must be two different images.'], rpt.photo.path);
+    end
+end
+
+% =========================================================================
 % 11. Files (auto-populated from figDir parent = outputDir)
 % =========================================================================
 rpt.files = buildFilesList(mdl, figDir, spec);
