@@ -1,0 +1,297 @@
+# Phase 12: Annotations, Layout, InitFcn, and Report
+
+**Inputs:** Final validated model, simulation plots from Phase 10, validation results
+**Outputs:** Annotated model, HTML report, LaTeX report (+ PDF if TeX available)
+
+---
+
+## Helper Function Signatures (Phase 12)
+
+| Function | Call | Key input formats |
+|----------|------|-------------------|
+| `saveModelScreenshots` | `files = saveModelScreenshots(mdl, figDir)` | `mdl`: model name; `figDir`: output directory |
+| `buildRptStruct` | `rpt = buildRptStruct(mdl, spec, tests, figDir, Name, Value)` | `spec.parameters`: struct array with `.name`, `.value`, `.unit` (same format as spec JSON); `tests`: struct array `.name/.expected/.simulated/.unit/.source`; NV pairs: `'duration'`, `'comparison'` (struct `.components/.deviations`), `'figures'` (cell array of explicit figure paths from `autoPlotValidation`) |
+| `generateReport` | `generateReport(outputDir, rpt)` | `rpt` struct from `buildRptStruct`; writes `report.html` + `report.tex` |
+| `compileLaTeX` | `success = compileLaTeX(texFile)` | `texFile`: full path to `.tex` file; returns boolean |
+| `validateSpec` | `[isValid, issues] = validateSpec(spec)` | `spec` needs: `.paper_id`, `.chapter_id`, `.section_id`, `.model_name`, `.model_type`, `.states` (struct array `.name`), `.parameters` (struct array `.name/.value`), `.equations_raw_latex`, `.status` |
+
+---
+
+**Phase 12 adapts to the pipeline variant:**
+- **Full pipeline:** Annotate subsystems, color-code, layout with `layoutSignalFlow`, verify InitFcn on hierarchical model.
+- **Simple path:** Annotate the flat model directly. Layout is `arrangeSystem`. Verify InitFcn on flat model.
+- **CPS:** Annotate the Stateflow chart block and its modes. Layout is `arrangeSystem` on top-level.
+
+**Batch Phase 12 into 2 MATLAB calls:**
+1. **Call 1:** Annotations + layout + coloring + auto-arrange + save (12a-12d)
+2. **Call 2:** Model screenshots + populate `rpt` struct + `generateReport` + `compileLaTeX` + open HTML (12e)
+
+---
+
+## 12a: Add equation annotations to each subsystem
+
+Use the `'rich'` interpreter with HTML formatting. Simulink does NOT support a `'latex'` interpreter.
+
+**Full pipeline:** Add annotations **both** next to each subsystem block in the top-level model **and** inside each subsystem.
+
+**Simple path:** Add annotations next to key blocks in the flat model.
+
+**CPS models:** Annotate the Stateflow chart block with mode descriptions, guard conditions, and transition actions.
+
+**Full pipeline annotation example:**
+```matlab
+ann = Simulink.Annotation('top_model/Propulsion_Eq');
+ann.Position = [x, y_below_block];
+ann.Interpreter = 'rich';
+ann.Text = ['<span style="font-size:10pt;">' ...
+    '<b>Propulsion (Eq 10a-b)</b><br/>' ...
+    'V&#775; = K<sub>1</sub>N<sup>2</sup> &minus; K<sub>2</sub>V<sup>2</sup><br/>' ...
+    'N&#775; = K<sub>5</sub>Q<sub>T</sub> &minus; K<sub>3</sub>N &minus; K<sub>4</sub>N<sup>2</sup><br/>' ...
+    '<i>V = surge velocity, N = shaft speed</i>' ...
+    '</span>'];
+```
+
+**HTML entity tips:** `&#775;` for derivative dot, `&psi;`/`&delta;`/`&omega;` for Greek, `<sub>`/`<sup>` for sub/superscripts, `&minus;` for minus.
+
+Each annotation should include:
+- Section title and equation numbers
+- All governing equations with proper math formatting
+- State variable definitions
+- Key parameter names and values
+
+## 12b: Layout and beautification
+
+**Full pipeline:** Layout should be clean from Phase 8e. If annotations shifted positions, re-route lines with `Simulink.BlockDiagram.routeLine(lines)`.
+
+**Simple path:** Run `Simulink.BlockDiagram.arrangeSystem(mdl, FullLayout=true)`.
+
+**CPS:** Run `Simulink.BlockDiagram.arrangeSystem(mdl, FullLayout=true)`.
+
+**Cosmetic refinements (one MATLAB call):**
+- **[Full only] Subsystem coloring:** Handled automatically by `layoutSignalFlow` (Step 6). No manual action needed.
+- **Annotations:** Place below blocks (>=20px gap). No overlaps.
+- **[Full only] Internal layout:** `arrangeSystem` inside each subsystem (safe).
+- **Final auto-arrange:** `Simulink.BlockDiagram.routeLine` on all top-level lines.
+
+## 12c: Verify parameter initialization
+
+**CRITICAL: The user must be able to open the model and click Play without running any scripts.**
+
+```matlab
+save_system('final_model');
+close_system('final_model');
+clearvars -except mdl  % Clear workspace to simulate fresh open
+load_system('final_model');
+sim('final_model');  % Should run without errors
+```
+
+**Full pipeline only:** If hierarchical model has a different name than flat, re-run `writeInitFcn`.
+
+**Common failure here:** InitFcn was written in Phase 7 with only plant parameters, but programmatic blocks added in Phase 8 reference additional parameters (gains, saturation limits, controller constants) that were never added to InitFcn. If this test fails with "Invalid setting for parameter 'Gain'" or similar, update the InitFcn to include ALL programmatic block parameters.
+
+## 12d: Clean disconnected lines and save the model
+
+**MANDATORY: Remove all disconnected (red) lines before saving.** These are left behind when blocks are deleted without first deleting their connected lines (e.g., removing Outport blocks in Phase 8). One sweep at the end catches all of them regardless of where they originated.
+
+```matlab
+% Delete all disconnected lines (src or dst == -1)
+allLines = find_system(mdl, 'FindAll', 'on', 'Type', 'line');
+for i = 1:numel(allLines)
+    try
+        src = get_param(allLines(i), 'SrcPortHandle');
+        dst = get_param(allLines(i), 'DstPortHandle');
+        if src == -1 || all(dst == -1)
+            delete_line(allLines(i));
+        end
+    catch
+    end
+end
+
+% Route remaining lines cleanly
+topLines = find_system(mdl, 'SearchDepth', 1, 'FindAll', 'on', 'Type', 'line');
+Simulink.BlockDiagram.routeLine(topLines);
+
+save_system(mdl);
+```
+
+## 12e: Generate reports and open them
+
+Generate **both** an HTML report and a LaTeX report.
+
+### Step 1: Save model screenshots
+
+Simulation PNGs were already saved in Phase 10c -- do NOT regenerate. Capture model screenshots:
+
+```matlab
+screenshotFiles = saveModelScreenshots('model_name', fullfile(outputDir, 'figures'));
+```
+
+This saves `fig_model.png` (top-level) plus `fig_<SubsystemName>.png` for each subsystem.
+
+### Step 2: Build rpt struct and generate report
+
+**Use `buildRptStruct` helper (MANDATORY) to construct the rpt struct:**
+```matlab
+rpt = buildRptStruct(mdl, spec, tests, figDir, 'duration', '~8 min', ...
+    'comparison', compStruct, 'figures', figFiles);
+% Optionally override the auto-generated abstract:
+% rpt.abstract = 'Custom abstract text here...';
+generateReport(outputDir, rpt);
+```
+
+**IMPORTANT:** Always pass `'figures', figFiles` where `figFiles` is the cell array returned by `autoPlotValidation` (plus any manually created combined figures). This ensures only figures from the current run are included — preventing stale files from previous runs from leaking into the report. If `'figures'` is omitted, `buildRptStruct` falls back to globbing `fig_*.png` from `figDir`, which is fragile when the output directory is reused.
+
+`buildRptStruct` reads spec + test results + figure files and produces the correctly-formatted `rpt` struct. It handles: struct array construction (not cells), LaTeX unit formatting, auto-abstract generation, figure discovery, and jsondecode quirks. The LLM only needs to provide the `comparison` struct (component mapping + deviations) and optionally a custom abstract.
+
+**`buildRptStruct` does NOT auto-populate `rpt.equations_latex` or `rpt.equations_html`.** The LLM must ALWAYS set these fields explicitly after calling `buildRptStruct`:
+- `rpt.equations_latex`: cell array, one entry per subsystem, each with `\subsection{}` + `\begin{align}...\end{align}` + where-clause
+- `rpt.equations_html`: cell array, same grouping, using `<h3>` headers + HTML entity math (`&#955;` for λ, `&#775;` for dot, `&#969;` for ω, `&#963;` for σ, `<sub>`/`<sup>` for sub/superscripts)
+
+If these fields are left empty, **Section 2 (Governing Equations) will be blank in the report.** This is the #1 report content bug.
+
+**NEVER manually construct the full `rpt` struct field-by-field.** This is the #1 source of format errors (cell arrays instead of struct arrays, wrong field names, missing LaTeX escaping). Let `buildRptStruct` handle it.
+
+**Always use `generateReport`** — never construct report HTML/LaTeX manually. The helper handles timestamps, base64 image encoding (via Java encoder, not `matlab.net.base64encode`), and section structure automatically.
+
+```matlab
+generateReport(outputDir, rpt);
+```
+
+**Report content structure (MANDATORY sections in order):**
+
+| Section | Report heading | Content |
+|---------|---------------|---------|
+| **Source Citation** | **Source** | **Paper title, authors, journal, year. MANDATORY for document-mode builds.** |
+| Abstract | Abstract | 3-5 sentences: what model, states, subsystems, validation |
+| Model Structure | 1. Model Structure | Table (subsystem, function, equations) + **model screenshot** |
+| Equations | 2. Governing Equations | **Subsystem sub-headers** with numbered LaTeX equations |
+| Parameters | 3. Parameters | Table with name, value, unit, description |
+| **Comparison with Source** | **4. Comparison with Source** | **Component mapping table**, command generator/controller deviations, **simulation comparison table** (expected vs simulated for each metric) |
+| Validation | 5. Validation Results | Multiple test scenario tables with Expected/Simulated/Status |
+| Figures | 6. Simulation Results | One figure per domain. **Every caption must cite the paper figure** |
+| Overall | 7. Overall Result | Component-level PASS/CLOSE/FAIL table + one-line summary |
+| Files | 8. Files | Table of output files |
+
+**Section 4 (Comparison with Source) is MANDATORY for document-mode builds.** It must include:
+- A table mapping every thesis/paper component to the corresponding model block
+- Explanation of any deviations from the source (different controller, simplified logic, etc.)
+- A side-by-side simulation comparison table (metric | paper value | model value | status)
+
+**Section 1 must include the top-level model screenshot and screenshots of each subsystem.**
+
+**Source citation fields (MANDATORY for document-mode builds):**
+After calling `buildRptStruct`, ALWAYS set these fields from the source document:
+```matlab
+rpt.paper_title = 'Full paper/thesis title';
+rpt.paper_authors = 'Author names';
+rpt.paper_journal = 'Journal/conference name, volume, issue, year';
+```
+These appear at the top of the report as a citation block. The abstract must also reference the paper title and authors. If the source is not a paper (derivation mode), set `rpt.paper_title = 'First-principles derivation'` and omit authors/journal.
+
+**System illustration (`rpt.photo`) — MANDATORY for all builds:**
+`rpt.photo` places a contextual image at the very top of the report (after Abstract), giving the reader immediate visual context of the physical system. **Always set this field.**
+- **Document-mode:** Use a system photo or diagram extracted from the paper.
+- **Derivation-mode:** Generate a TikZ illustration of the physical system (stylized/cartoon-style, NOT a free-body diagram). Compile to PNG via pdflatex + pdftoppm.
+
+```matlab
+% Document mode:
+rpt.photo = struct('path', fullfile(figDir, 'system_photo.png'), 'caption', 'Three-phase induction motor');
+% Derivation mode (after compiling TikZ):
+rpt.photo = struct('path', fullfile(figDir, 'vehicle_illustration.png'), 'caption', 'Vehicle longitudinal dynamics model');
+```
+
+The technical free-body diagram (with force vectors, variable labels, dimensions) goes in `rpt.schematic` — this appears in Section 2 (Governing Equations). These are two different images serving different purposes:
+- `rpt.photo`: "What is this system?" (contextual, cartoon-like)
+- `rpt.schematic`: "What are the variables and forces?" (technical, annotated)
+
+If `rpt.photo` is not set, the report will have no first image — this is the most common visual gap in generated reports.
+
+**Key `rpt` struct field guidance:**
+- `rpt.model_name` -- Simulink model name (e.g., `'induction_motor_dq'`). **Always set this.** If `rpt.model_figure` is missing or the file doesn't exist, `generateReport` will automatically capture a screenshot of the top-level model and place it in Section 1. This makes the model screenshot foolproof — just set `rpt.model_name = mdl;`.
+- `rpt.model_figure` -- (optional) path to top-level model screenshot PNG. Auto-filled from `rpt.model_name` if not provided. Placed in **Section 1 (Model Structure)**, NOT in `rpt.figures`. Do NOT put `fig_model.png` in `rpt.figures` — that section is only for simulation output plots.
+- `rpt.equations_latex` -- cell array, one per subsystem group, with `\subsection{}` headers. **Each equation must be on its own line in a numbered `align` environment.** Use `\\` between equations. NEVER concatenate multiple equations on one line — this is the #1 report formatting bug.
+  ```matlab
+  rpt.equations_latex = {
+      ['\subsection{Flux Linkage ODEs}' newline ...
+       '\begin{align}' newline ...
+       '\dot{\lambda}_{ds} &= v_{ds} - \frac{R_s L_r}{\sigma}\lambda_{ds} + \frac{R_s L_m}{\sigma}\lambda_{dr} + \omega_e\lambda_{qs} \\' newline ...
+       '\dot{\lambda}_{qs} &= v_{qs} - \frac{R_s L_r}{\sigma}\lambda_{qs} + \frac{R_s L_m}{\sigma}\lambda_{qr} - \omega_e\lambda_{ds}' newline ...
+       '\end{align}']
+  };
+  ```
+- `rpt.equations_html` -- same structure in HTML
+- `rpt.parameters` -- struct array. **Units must be proper LaTeX:** use `\\Omega` not `Omega`, `\\text{mH}` not `mH`, `\\text{kg}\\cdot\\text{m}^2` not `kg*m^2`. Use display values as the user would write them (e.g., `0.8` mH not `8.0000e-04` H).
+- `rpt.figures` -- struct array with `.path`, `.caption`, `.label`. Captions must reference paper figures. **Include ALL simulation figures from Phase 10c** (minimum 4 for a 5-state model).
+- `rpt.tests` -- struct array from `evaluateTests`. **Group by scenario with separate section headers.** Include paper values. Must have at least 3 test scenarios (per Phase 10a rule).
+
+### Report quality standard
+
+The report must meet this quality bar:
+
+**Simulation settings — driven by `spec.validation_figures`:**
+- `StopTime` = longest `t_range` from `spec.validation_figures` (not a hard-coded default)
+- Disturbance timing = from `spec.simulation_setup.load_step_time` (extracted from paper in Phase 2-3)
+- Units in plots = from `spec.validation_figures[i].units` (match the paper's axes exactly)
+- If the model uses internal quantities that differ from the paper's plot units (e.g., electrical vs mechanical speed), apply the conversion noted in `spec.validation_figures[i].notes`
+
+**Figures to generate — one per `spec.validation_figures` entry:**
+- Each figure reproduces one paper figure as closely as possible
+- Use the `layout` field: `"stacked"` = subplots sharing time axis, `"overlay"` = same axes with legend
+- Use `y_ranges` for axis limits (approximate — match paper's visual scale)
+- Use `t_range` for x-axis limits
+- Each caption MUST cite the paper figure (e.g., "cf. Paper Fig 16")
+- **Additionally**, generate per-subsystem figures from `autoPlotValidation` for ALL logged signals (comprehensive coverage beyond just the paper's figures)
+
+**Each figure** should be full-size (not subplot grids), with proper axis labels, units, and legends.
+
+**Validation tables:**
+- Separate table per test scenario
+- Columns: Check | Expected | Simulated | Status
+- Expected values reference specific paper figures or tables
+
+**Report structure (strict ordering):**
+1. Model Structure (table + screenshot)
+2. Governing Equations (LaTeX, numbered, grouped by subsystem)
+3. Parameters (table with symbol, value, unit, description)
+4. Validation Results (per-scenario tables)
+5. Simulation Results (paper-figure reproductions FIRST, then all-signal plots)
+6. Overall Result (component pass/fail + summary)
+7. Files
+
+**Output format:** Generate both HTML and LaTeX. Compile LaTeX to PDF using `compileLaTeX`.
+
+### Step 3: Try to convert LaTeX to PDF
+
+```matlab
+texFile = fullfile(pwd, 'output', 'report.tex');
+success = compileLaTeX(texFile);
+```
+
+Also open the HTML report:
+```matlab
+web(fullfile(pwd, 'output', 'report.html'), '-browser');
+```
+
+---
+
+## Gate: Phase 12 Complete (Final Deliverable Check) -- MANDATORY
+
+```
+Final Deliverable Check:
+- [ ] Final model .slx saved to output/models/
+      (hierarchical for full pipeline, flat for simple path, CPS for hybrid)
+- [ ] [Full only] Flat model backup .slx also saved to output/models/
+- [ ] Model opens and simulates with just Play button (close + reload + sim test)
+- [ ] NO To Workspace blocks in final model (signal logging only via `addSignalLogging`)
+- [ ] **[Full only] `layoutSignalFlow` called after final hierarchy/wiring change (BLOCKING)**
+      If model has subsystems and layoutSignalFlow was NOT called, STOP and call it now.
+      `arrangeSystem` alone is NOT acceptable for top-level layout.
+- [ ] report.html exists and opened in browser
+- [ ] report.tex exists; report.pdf generated (or TeX unavailable documented)
+- [ ] Model screenshots are current (taken AFTER layoutSignalFlow, not before)
+- [ ] Report generated via `buildRptStruct` + `generateReport` (not hand-built)
+- [ ] Plots generated via `autoPlotValidation` (not manual figure/plot calls)
+- [ ] [Full only] Equation annotations added to subsystems (12a)
+- [ ] [Document mode] Source comparison section included in report (Section 4)
+- [ ] Inform user of all output file locations
+```

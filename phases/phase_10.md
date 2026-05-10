@@ -1,0 +1,258 @@
+# Phase 10: Simulate and Validate
+
+**Inputs:** Complete model (all components built, sign chains documented)
+**Outputs:** Validation results (PASS/CLOSE/FAIL), simulation plots, validation report
+**Next phase:** Phase 12 (Read `phase_12.md`)
+
+---
+
+## Helper Function Signatures (Phase 10)
+
+| Function | Call | Key input formats |
+|----------|------|-------------------|
+| `evaluateTests` | `results = evaluateTests(tests)` | `tests`: struct array with `.name`, `.expected` (numeric), `.simulated` (numeric), `.unit`, `.source` |
+| `autoPlotValidation` | `figFiles = autoPlotValidation(mdl, simOut, spec, figDir)` | `simOut`: from `sim()`; `spec` needs `.physical_subsystems` (struct array with `.name`, `.outports`); `figDir`: output path |
+
+---
+
+## Gate: Before Phase 10 (MANDATORY all variants)
+
+```
+Phase Gate -- Ready for Phase 10?
+- [ ] Model saved (flat for simple path, hierarchical for full, CPS for hybrid)
+- [ ] ALL components in registry have status "built" (no "planned" remaining)
+- [ ] [Full/CPS only] Phase 8 programmatic blocks added (if any)
+- [ ] [Full/CPS only] Sign chain documented (if feedback loops exist)
+- [ ] [Simple only] arrangeSystem called on flat model
+- [ ] Signal logging enabled via `addSignalLogging(mdl, spec, ...)` (NOT To Workspace blocks)
+```
+
+---
+
+## 10a: Design multiple validation test scenarios
+
+### MANDATORY FIRST ACTION: Read spec.simulation and spec.validation (BLOCKING GATE)
+
+**Before designing ANY test, read the spec JSON's `simulation` and `validation` fields.** These were populated in Phase 1-3 by extracting test conditions directly from the paper's figures and text. They are the ground truth for what to simulate and what to compare against.
+
+```matlab
+spec = jsondecode(fileread(specFile));
+fprintf('=== Spec-defined simulation conditions ===\n');
+if isfield(spec, 'simulation')
+    simCfg = spec.simulation;
+    fprintf('  stop_time: %g s\n', simCfg.stop_time);
+    if isfield(simCfg, 'load_torque'), fprintf('  load_torque: %g\n', simCfg.load_torque); end
+    if isfield(simCfg, 'load_step_time'), fprintf('  load_step_time: %g s\n', simCfg.load_step_time); end
+end
+fprintf('\n=== Spec-defined validation targets ===\n');
+if isfield(spec, 'validation')
+    for i = 1:numel(spec.validation)
+        v = spec.validation(i);
+        fprintf('  %s: %.4g %s (source: %s)\n', v.name, v.expected, v.unit, v.source);
+    end
+end
+```
+
+**Rules:**
+1. **Use `spec.simulation` conditions** (stop_time, load_torque, load_step_time) as the primary test setup — do NOT invent your own test values when the spec defines them.
+2. **Use `spec.validation` targets** as the expected values — these come from the paper's figures/tables, not from generic physics formulas.
+3. **Match the paper's units** in plots: if `spec.validation` uses rad/s, plot in rad/s (not rpm). If it references a specific figure, your plot must be visually comparable.
+4. **You may ADD extra tests** beyond what the spec defines (e.g., locked rotor if not listed), but you must NOT skip or replace the spec-defined ones.
+5. If `spec.simulation` or `spec.validation` is missing (legacy spec or derivation mode), fall back to designing tests from physics. But for document-mode builds with a populated spec, the spec is authoritative.
+
+**Gate check (print before proceeding):**
+```
+10a Spec Validation Check:
+- [ ] spec.simulation read: stop_time=___, load conditions=___
+- [ ] spec.validation read: N targets from paper figures
+- [ ] Test conditions match spec (not improvised)
+- [ ] Plot units match spec.validation units
+```
+
+---
+
+Design **at least 3 test scenarios** exercising different operating regimes. A single scenario is NEVER sufficient. For each test, define:
+1. Name
+2. Setup (parameter/input changes)
+3. Expected result with source (**from spec.validation, not invented**)
+4. Tolerance (+/-5% PASS, +/-25% CLOSE)
+5. Duration (**from spec.simulation.stop_time**)
+
+**MINIMUM 3 tests is a HARD RULE.** Even simple models need: (a) a baseline/no-load test, (b) a nominal operating point test, (c) a stressed/overload test.
+
+Common patterns:
+- **Motor** -> locked rotor (stall current) / no-load startup (sync speed) / load step (speed drop, torque match)
+- **Vehicle** -> cruise / step steer / braking
+- **Ship** -> steady ahead / turning circle / zig-zag
+- **Spring-damper** -> free decay / forced / step
+- **CPS** -> mode transitions, energy dissipation, terminal behavior, no chatter
+
+## 10b: Run test scenarios
+
+```matlab
+set_param(mdl, 'StopTime', 'T');
+set_param(mdl, 'SolverType', 'Variable-step', 'Solver', 'VariableStepAuto');
+simOut = sim(mdl);
+```
+
+**Data access after simulation (signal logging):** When using signal logging (preferred — see Phase 7c), data is in `simOut.logsout`:
+```matlab
+simOut = sim(mdl);
+wr_data = simOut.logsout.get('wr_out').Values.Data;
+t = simOut.logsout.get('wr_out').Values.Time;
+% Or iterate:
+for i = 1:simOut.logsout.numElements
+    sig = simOut.logsout.get(i);
+    fprintf('%s: final = %.4f\n', sig.Name, sig.Values.Data(end));
+end
+```
+
+**Data access (To Workspace blocks fallback):** If using `addLogging` with ToWorkspace blocks, data is accessed via `simOut.<varName>` (timeseries) or directly from the base workspace depending on model config. Check `class(simOut)` before indexing.
+
+**`yout` Dataset gotcha:** If using `SaveOutput='on'`, `yout` Dataset elements may have empty `.Name` fields. Access by index (`yout{1}.Values`) not by name (`yout.get('V')`).
+
+## 10c: Extract and plot results
+
+**Two categories of figures are generated, in this priority order:**
+
+### Category 1: Paper figure reproductions (from `spec.validation_figures`)
+
+**These are the primary validation deliverable.** Each entry in `spec.validation_figures` defines one figure to generate that matches a specific paper figure. The spec drives everything: signals, layout, axis ranges, units, and time range.
+
+```matlab
+% Read validation_figures from spec
+if isfield(spec, 'validation_figures')
+    valFigs = spec.validation_figures;
+    fprintf('Generating %d paper-figure reproductions:\n', numel(valFigs));
+    for i = 1:numel(valFigs)
+        fprintf('  %s: %s (%s)\n', valFigs(i).paper_fig, valFigs(i).title, strjoin(valFigs(i).signals, ', '));
+    end
+end
+```
+
+For each `validation_figures` entry:
+1. Extract the listed signals from `simOut.logsout` (apply conversions from `.notes` field)
+2. Create figure with `.layout` (`"stacked"` = subplots, `"overlay"` = same axes)
+3. Set axis limits from `.y_ranges` and `.t_range`
+4. Set axis labels from `.units`
+5. Title = `.title` + " (cf. " + `.paper_fig` + ")"
+6. Save as `fig_paper_<fig_number>.png`
+
+**Plot units and axes must match the paper's figures exactly.** If the paper plots mechanical speed in rad/s, use mechanical speed in rad/s. If the model uses electrical speed internally, apply the conversion noted in `spec.validation_figures[i].notes`. The report reader should be able to hold your figure next to the paper's figure and see agreement.
+
+### Category 2: Comprehensive signal coverage (from `autoPlotValidation`)
+
+**Use `autoPlotValidation` helper (MANDATORY):**
+```matlab
+figFiles = autoPlotValidation(mdl, simOut, spec, figDir);
+```
+
+This generates one figure per physical subsystem defined in `spec.physical_subsystems`, plus an optional inputs figure. File naming is `fig_<sanitized_subsystem_name>.png`. The helper is **domain-agnostic** — it works for any dynamic system (motors, ships, quadrotors, spring-dampers, etc.) by reading signal groupings from the spec.
+
+**Generated figures (spec-driven):**
+- One PNG per `spec.physical_subsystems[i]` entry, plotting the signals listed in `.outports`
+- `fig_inputs.png` — input/disturbance signals (from `spec.inputs` and/or `spec.simulation.load_step_time`)
+- If no `physical_subsystems` defined, falls back to plotting all logsout signals individually (up to 8)
+
+**Layout decision (automatic):**
+- Signals with similar magnitudes (peak ratio < 10) → overlay with legend
+- Signals with very different scales → subplots (one per signal, max 6)
+- Single signal → one axes
+
+**Signal discovery:** The helper searches logsout by exact name first, then tries rule-based aliases (Greek prefix splitting, CamelCase boundary insertion, underscore removal, case variants). This handles naming mismatches between spec and model (e.g., `lamds` finds `lam_ds` or `lambda_ds`).
+
+**Display names:** Signal names are auto-formatted for TeX axis labels using Greek prefix detection (e.g., `lamds` → `\lambda_{ds}`, `wr` → `\omega_{r}`, `Te` → `T_e`).
+
+### Figure ordering in report
+
+Paper-figure reproductions (Category 1) appear FIRST in the report's Simulation Results section, followed by the comprehensive per-subsystem plots (Category 2). This puts the direct paper comparison front-and-center.
+
+**MINIMUM figure set:**
+1. **All `spec.validation_figures` entries reproduced** (paper figure matches)
+2. **ALL state variables** grouped by physical subsystem (one figure per subsystem)
+3. **ALL algebraic outputs** grouped by physical subsystem
+4. **Key dynamics** visible in transient + steady-state regions
+
+## 10d: Visual comparison with reference figures
+
+**Compare simulation results directly against the paper's figures and data.** This is the most important validation step.
+
+1. **Re-read the paper pages** containing result plots and data tables
+2. **For each simulation plot**, identify the corresponding paper figure
+3. **Read both images** and compare visually -- shape, scale, key features
+4. **Extract approximate numeric values** from reference plots by reading axis values
+5. **Carry the paper figure reference into the report** -- every simulation figure caption must cite the paper figure
+6. **If the paper has data tables**, extract values as expected values in `tests` struct
+
+For derivation mode, compare against physics-based expectations.
+
+## 10e: Physical plausibility check
+
+Before comparing numbers:
+- Are magnitudes reasonable?
+- Are signs correct?
+- Do steady-state values match known physics?
+- Are transient behaviors reasonable?
+
+## 10f: Quantitative validation with PASS / CLOSE / FAIL
+
+```matlab
+tests(1).name = 'No-load speed';
+tests(1).expected = 1800;
+tests(1).simulated = wr_steady * 30/pi;
+tests(1).unit = 'rpm';
+tests(1).source = 'synchronous speed = 120*f/P';
+results = evaluateTests(tests);
+```
+
+| Status | Criteria | Meaning |
+|--------|----------|---------|
+| **PASS** | Within +/-5% | Model accurately reproduces the target |
+| **CLOSE** | Within +/-25% but outside +/-5% | Correct trend, minor quantitative discrepancy |
+| **FAIL** | Outside +/-25%, wrong sign/trend, or divergent | Significant error |
+
+**CLOSE is acceptable** -- document why.
+
+## 10g: Diagnose discrepancies with reasoning
+
+**Reason about the physics before changing code:**
+1. Trace the signal path: which subsystem's output is wrong?
+2. Dynamics problem (wrong equation) or wiring problem (wrong sign, missing conversion)?
+3. Coordinate frames and sign conventions
+4. Nondimensional vs dimensional quantities
+
+## 10h: Refinement loop (MAX 10 ITERATIONS)
+
+**If validation fails, iterate at most 10 times.** Each iteration is one complete cycle: diagnose -> fix -> re-simulate -> re-validate. Each iteration must be meaningfully different from the previous one.
+
+**Each iteration:**
+1. **Physics-first diagnosis** -- mentally trace signal flow
+2. **Identify likely cause** -- sign error > unit error > parameter error > equation error
+3. **Targeted fix** -- explain what will change and why
+4. **Re-simulate and re-validate**
+5. **Keep an audit trail** -- log each attempt
+
+**Example counting:** Diagnosis points to parameter scaling -> fix parameter -> re-simulate -> still FAIL = 1 iteration spent. Diagnosis points to wrong equation form -> change equation -> re-simulate -> PASS = 2 iterations total. Stop.
+
+**After 10 failed iterations -- terminal failure handling:**
+1. Set `spec.status = 'validation_failed'`
+2. Document in `spec.assumptions`: what was tried, likely root cause, what might fix it
+3. Proceed to Phase 12 -- report generated with **VALIDATION INCOMPLETE** banner
+4. Report includes: all plots (even wrong ones), audit trail, clear statement of mismatch
+5. In interactive mode, **inform the user** before proceeding
+
+**Do not keep iterating past 10.** Diminishing returns waste time and context.
+
+## 10i: Write validation report
+
+Save as `chapter_##/validation_report.md`:
+- All test scenarios with PASS/CLOSE/FAIL
+- Target figure/table/text claim from source
+- Expected vs. simulated values
+- Mismatch summary with root causes
+- Audit trail of fixes
+
+## 10j: Save results and scripts
+
+Save simulation results, standalone simulation script, and validation script.
+Update spec status to `validated` (or `needs_review` if any FAIL remains).
