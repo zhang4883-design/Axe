@@ -215,7 +215,7 @@ function [cellEq, eqTypes, eventEqs, resetEqs] = classifyAndSort(cellEq)
         eq = cellEq{i};
         if contains(eq, '>=') || contains(eq, '<=')
             types{i} = 'event';
-        elseif ~contains(eq, '\dot{') && contains(eq, ',')
+        elseif ~contains(eq, '\dot{') && hasTopLevelComma(eq)
             % Comma-separated resets: "v = -0.8*v, h = 0"
             types{i} = 'reset';
         elseif contains(eq, '\dot{')
@@ -243,6 +243,23 @@ function [cellEq, eqTypes, eventEqs, resetEqs] = classifyAndSort(cellEq)
     newOrder = [algIdx, odeIdx];
     cellEq = cellEq(newOrder);
     eqTypes = types(newOrder);
+end
+
+function yes = hasTopLevelComma(eq)
+%HASTOPLEVELCOMMA Check if equation has a comma NOT inside parentheses.
+%   "v = -0.8*v, h = 0" → true (reset equation)
+%   "y = max(x, threshold)" → false (comma is inside function args)
+    yes = false;
+    depth = 0;
+    for k = 1:length(eq)
+        ch = eq(k);
+        if ch == '(' || ch == '{', depth = depth + 1;
+        elseif ch == ')' || ch == '}', depth = depth - 1;
+        elseif ch == ',' && depth == 0
+            yes = true;
+            return;
+        end
+    end
 end
 
 %% ========================================================================
@@ -463,6 +480,7 @@ end
 
 function [tok, i] = parseVariable(str, i)
 %PARSEVARIABLE Parse a variable name (letters, digits, underscores).
+%   If the name is a known math function followed by '(', emit 'func' token.
     n = length(str);
     start = i;
     while i <= n
@@ -474,7 +492,17 @@ function [tok, i] = parseVariable(str, i)
             break;
         end
     end
-    tok = struct('type', 'var', 'value', str(start:i-1));
+    name = str(start:i-1);
+
+    % Check if this is a function call: known name followed by '('
+    knownFuncs = {'exp','log','sqrt','abs','sin','cos','tan','asin','acos','atan','atan2',...
+                  'sinh','cosh','tanh','sign','floor','ceil','round','mod','rem',...
+                  'max','min','pow','log10','log2'};
+    if any(strcmp(name, knownFuncs)) && i <= n && str(i) == '('
+        tok = struct('type', 'func', 'value', name);
+    else
+        tok = struct('type', 'var', 'value', name);
+    end
 end
 
 %% ========================================================================
@@ -539,7 +567,7 @@ function yes = isValueNode(node)
     yes = false;
     if ~isstruct(node), return; end
     if isfield(node, 'type')
-        yes = any(strcmp(node.type, {'num', 'var', 'binop', 'unary', 'func', 'frac'}));
+        yes = any(strcmp(node.type, {'num', 'var', 'binop', 'unary', 'func', 'func2', 'frac'}));
     end
 end
 
@@ -603,19 +631,32 @@ function [node, pos] = parseAtom(tokens, pos)
                 % \sin, \cos, etc. — argument in () or {}
                 funcName = tok.value;
                 pos = pos + 1;
+                multiInputFuncs = {'atan2','mod','rem','max','min','pow'};
                 if pos <= numel(tokens) && strcmp(tokens(pos).type, 'lparen')
                     pos = pos + 1;  % skip (
                     [arg, pos] = parseAddSub(tokens, pos);
-                    if pos <= numel(tokens) && strcmp(tokens(pos).type, 'rparen')
-                        pos = pos + 1;  % skip )
+                    % Check for comma-separated second argument (multi-input functions)
+                    if pos <= numel(tokens) && strcmp(tokens(pos).type, 'comma') && any(strcmp(funcName, multiInputFuncs))
+                        pos = pos + 1;  % skip comma
+                        [arg2, pos] = parseAddSub(tokens, pos);
+                        if pos <= numel(tokens) && strcmp(tokens(pos).type, 'rparen')
+                            pos = pos + 1;  % skip )
+                        end
+                        node = struct('type', 'func2', 'name', funcName, 'arg1', arg, 'arg2', arg2);
+                    else
+                        if pos <= numel(tokens) && strcmp(tokens(pos).type, 'rparen')
+                            pos = pos + 1;  % skip )
+                        end
+                        node = struct('type', 'func', 'name', funcName, 'arg', arg);
                     end
                 elseif pos <= numel(tokens) && strcmp(tokens(pos).type, 'lbrace')
                     [arg, pos] = parseBraceGroup(tokens, pos);
+                    node = struct('type', 'func', 'name', funcName, 'arg', arg);
                 else
                     % No parens — take the next atom
                     [arg, pos] = parseAtom(tokens, pos);
+                    node = struct('type', 'func', 'name', funcName, 'arg', arg);
                 end
-                node = struct('type', 'func', 'name', funcName, 'arg', arg);
             end
 
         case 'lparen'
@@ -823,6 +864,21 @@ function [nodeIdx, nodeOps, nodeCount, eqNodes, edgeSrc, edgeDst, edgePri, varMa
             eqNodes(end+1) = nodeIdx;
 
             edgeSrc(end+1) = argIdx; edgeDst(end+1) = nodeIdx; edgePri(end+1) = 1;
+
+        case 'func2'
+            % Two-argument function: atan2(a, b), max(a, b), etc.
+            [arg1Idx, nodeOps, nodeCount, eqNodes, edgeSrc, edgeDst, edgePri, varMap] = ...
+                buildEqGraph_rhs(node.arg1, nodeOps, nodeCount, eqNodes, edgeSrc, edgeDst, edgePri, varMap);
+            [arg2Idx, nodeOps, nodeCount, eqNodes, edgeSrc, edgeDst, edgePri, varMap] = ...
+                buildEqGraph_rhs(node.arg2, nodeOps, nodeCount, eqNodes, edgeSrc, edgeDst, edgePri, varMap);
+
+            nodeCount = nodeCount + 1;
+            nodeIdx = nodeCount;
+            nodeOps{nodeIdx} = node.name;
+            eqNodes(end+1) = nodeIdx;
+
+            edgeSrc(end+1) = arg1Idx; edgeDst(end+1) = nodeIdx; edgePri(end+1) = 1;
+            edgeSrc(end+1) = arg2Idx; edgeDst(end+1) = nodeIdx; edgePri(end+1) = 2;
 
         otherwise
             error('odeBuilder:unknownNode', 'Unknown AST node type: %s', node.type);
@@ -1057,7 +1113,7 @@ function [m, warnings] = buildSimulinkModel(mdl, c, asts, cellEq, eqTypes, param
                 m.nodeToBlock(nodeIdx) = h;
                 yPos = yPos + 50;
 
-            elseif any(strcmp(op, {'exp', 'log', 'sqrt'}))
+            elseif any(strcmp(op, {'exp', 'log', 'log10', 'log2', 'sqrt'}))
                 blockCount.power = blockCount.power + 1;
                 blkName = sprintf('%s%d', op, blockCount.power);
                 h = add_block('simulink/Math Operations/Math Function', [mdl '/' blkName], ...
@@ -1066,6 +1122,55 @@ function [m, warnings] = buildSimulinkModel(mdl, c, asts, cellEq, eqTypes, param
                 blockHandles(nodeIdx) = h;
                 m.nodeToBlock(nodeIdx) = h;
                 yPos = yPos + 50;
+
+            elseif any(strcmp(op, {'asin', 'acos', 'atan'}))
+                blockCount.trig = blockCount.trig + 1;
+                blkName = sprintf('%s%d', op, blockCount.trig);
+                h = add_block('simulink/Math Operations/Trigonometric Function', [mdl '/' blkName], ...
+                    'Operator', op, ...
+                    'Position', [xPos+150, yPos, xPos+190, yPos+30]);
+                blockHandles(nodeIdx) = h;
+                m.nodeToBlock(nodeIdx) = h;
+                yPos = yPos + 50;
+
+            elseif any(strcmp(op, {'abs'}))
+                blockCount.power = blockCount.power + 1;
+                blkName = sprintf('abs%d', blockCount.power);
+                h = add_block('simulink/Math Operations/Abs', [mdl '/' blkName], ...
+                    'Position', [xPos+150, yPos, xPos+190, yPos+30]);
+                blockHandles(nodeIdx) = h;
+                m.nodeToBlock(nodeIdx) = h;
+                yPos = yPos + 50;
+
+            elseif any(strcmp(op, {'sinh', 'cosh', 'tanh', 'sign', ...
+                    'floor', 'ceil', 'round'}))
+                % Single-input functions — use Fcn block
+                blockCount.power = blockCount.power + 1;
+                blkName = sprintf('%s%d', op, blockCount.power);
+                h = add_block('simulink/User-Defined Functions/Fcn', [mdl '/' blkName], ...
+                    'Expr', [op '(u)'], ...
+                    'Position', [xPos+150, yPos, xPos+220, yPos+30]);
+                blockHandles(nodeIdx) = h;
+                m.nodeToBlock(nodeIdx) = h;
+                yPos = yPos + 50;
+
+            elseif any(strcmp(op, {'atan2', 'mod', 'rem', 'max', 'min', 'pow'}))
+                % Multi-input functions — use MATLAB Function block
+                blockCount.power = blockCount.power + 1;
+                blkName = sprintf('%s%d', op, blockCount.power);
+                h = add_block('simulink/User-Defined Functions/MATLAB Function', [mdl '/' blkName], ...
+                    'Position', [xPos+150, yPos, xPos+230, yPos+40]);
+                % Set the function code
+                rt = sfroot;
+                chart = rt.find('-isa', 'Stateflow.EMChart', 'Path', [mdl '/' blkName]);
+                chart.Script = sprintf(['function y = %s_fcn(u1, u2)\n' ...
+                    '%%#codegen\n' ...
+                    'y = %s(u1, u2);\n' ...
+                    'end\n'], op, op);
+                blockHandles(nodeIdx) = h;
+                m.nodeToBlock(nodeIdx) = h;
+                yPos = yPos + 60;
+                warnings{end+1} = sprintf('Used MATLAB Function block for %s() (multi-input)', op);
 
             elseif strcmp(op, '^')
                 blockCount.power = blockCount.power + 1;

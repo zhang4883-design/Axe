@@ -75,6 +75,14 @@ function htmlFile = fillReport(outputDir, rpt)
 %         .delta       — perturbation fraction (e.g., 0.10)
 %         .figure      — (optional) tornado chart filename
 %
+%     .overview_image  — (optional) struct with:
+%         .file       — filename in figures/ (e.g., 'cartoon_system.png')
+%         .caption    — caption text (e.g., 'Variable-speed wind turbine')
+%
+%     .schematic      — (optional) struct with:
+%         .file       — filename in figures/ (e.g., 'schematic_system.png')
+%         .caption    — caption text (e.g., 'Free body diagram / signal flow')
+%
 %   Outputs:
 %     htmlFile — path to written report.html
 
@@ -103,6 +111,17 @@ html{end+1} = sprintf('<p><em>Author: %s</em></p>', esc(rpt.author));
 html{end+1} = sprintf('<p><em>Generated: %s by xToSimV2 pipeline</em></p>', esc(rpt.date));
 html{end+1} = '';
 
+% Overview image (cartoon/illustration) — before section numbering starts
+if isfield(rpt, 'overview_image') && ~isempty(rpt.overview_image)
+    html{end+1} = '<div style="text-align:center; margin: 20px 0;">';
+    html{end+1} = sprintf('<img src="figures/%s" alt="System Overview" style="max-width:70%%;">', esc(rpt.overview_image.file));
+    if isfield(rpt.overview_image, 'caption') && ~isempty(rpt.overview_image.caption)
+        html{end+1} = sprintf('<p><em>%s</em></p>', rpt.overview_image.caption);
+    end
+    html{end+1} = '</div>';
+    html{end+1} = '';
+end
+
 % Dynamic section counter (sections are numbered sequentially)
 secNum = 0;
 
@@ -111,6 +130,16 @@ secNum = secNum + 1;
 html{end+1} = sprintf('<h2>%d. Introduction</h2>', secNum);
 html{end+1} = sprintf('<p>%s</p>', rpt.introduction);
 html{end+1} = '';
+
+% Schematic / FBD (after introduction, before System Overview)
+if isfield(rpt, 'schematic') && ~isempty(rpt.schematic)
+    html{end+1} = '<h3>System Schematic</h3>';
+    html{end+1} = sprintf('<img src="figures/%s" alt="System Schematic">', esc(rpt.schematic.file));
+    if isfield(rpt.schematic, 'caption') && ~isempty(rpt.schematic.caption)
+        html{end+1} = sprintf('<p><em>%s</em></p>', rpt.schematic.caption);
+    end
+    html{end+1} = '';
+end
 
 % Section: System Overview
 secNum = secNum + 1;
@@ -133,40 +162,65 @@ html{end+1} = '';
 secNum = secNum + 1;
 secNumSubsystems = secNum;
 html{end+1} = sprintf('<h2>%d. Subsystem Descriptions</h2>', secNum);
+eqCounter = 0; % Running equation number across all subsystems
 if isfield(rpt, 'subsystems')
     for i = 1:numel(rpt.subsystems)
         ss = rpt.subsystems(i);
         html{end+1} = sprintf('<h3>%d.%d %s (%s)</h3>', secNumSubsystems, i, esc(ss.name), esc(ss.eq_ref));
 
-        % Equations
+        % Equations (auto-convert LaTeX to HTML, numbered sequentially)
         if isfield(ss, 'equations') && ~isempty(ss.equations)
             eqs = ss.equations;
             if ischar(eqs), eqs = {eqs}; end
             for j = 1:numel(eqs)
-                html{end+1} = sprintf('<div class="eq">%s</div>', eqs{j});
+                eqCounter = eqCounter + 1;
+                eq = eqs{j};
+                % If equation contains LaTeX commands, convert to HTML
+                if contains(eq, '\')
+                    eq = latexToHtml(eq);
+                end
+                html{end+1} = sprintf('<div class="eq-numbered"><span class="eq-body">%s</span><span class="eq-num">(%d)</span></div>', eq, eqCounter);
             end
         end
 
-        % Parameters table (optional 'formula' column if any param has it)
+        % Parameters table (auto-detect columns: unit, formula, source)
         if isfield(ss, 'parameters') && ~isempty(ss.parameters)
             params = ss.parameters;
             hasFormula = isfield(params, 'formula') && any(~cellfun(@isempty, {params.formula}));
-            if hasFormula
-                html{end+1} = '<table><tr><th>Parameter</th><th>Formula</th><th>Value</th><th>Source</th></tr>';
-                for j = 1:numel(params)
+            hasUnit = isfield(params, 'unit') && any(~cellfun(@isempty, {params.unit}));
+            hasSource = isfield(params, 'source');
+
+            % Build header
+            hdr = '<tr><th>Parameter</th>';
+            if hasFormula, hdr = [hdr '<th>Formula</th>']; end
+            hdr = [hdr '<th>Value</th>'];
+            if hasUnit, hdr = [hdr '<th>Unit</th>']; end
+            if hasSource, hdr = [hdr '<th>Source</th>']; end
+            hdr = [hdr '</tr>'];
+            html{end+1} = ['<table>' hdr];
+
+            for j = 1:numel(params)
+                row = sprintf('<tr><td>%s</td>', esc(params(j).name));
+                if hasFormula
                     formula = '';
                     if isfield(params(j), 'formula') && ~isempty(params(j).formula)
                         formula = params(j).formula;
                     end
-                    html{end+1} = sprintf('<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>', ...
-                        esc(params(j).name), formula, esc(params(j).value), esc(params(j).source));
+                    row = [row sprintf('<td>%s</td>', formula)];
                 end
-            else
-                html{end+1} = '<table><tr><th>Parameter</th><th>Value</th><th>Source</th></tr>';
-                for j = 1:numel(params)
-                    html{end+1} = sprintf('<tr><td>%s</td><td>%s</td><td>%s</td></tr>', ...
-                        esc(params(j).name), esc(params(j).value), esc(params(j).source));
+                row = [row sprintf('<td>%s</td>', esc(params(j).value))];
+                if hasUnit
+                    unit = '';
+                    if isfield(params(j), 'unit') && ~isempty(params(j).unit)
+                        unit = params(j).unit;
+                    end
+                    row = [row sprintf('<td>%s</td>', esc(unit))];
                 end
+                if hasSource
+                    row = [row sprintf('<td>%s</td>', esc(params(j).source))];
+                end
+                row = [row '</tr>'];
+                html{end+1} = row;
             end
             html{end+1} = '</table>';
         end
@@ -454,6 +508,78 @@ s = strrep(s, '>', '&gt;');
 end
 
 % =========================================================================
+function html = latexToHtml(tex)
+%LATEXTOHTML Convert LaTeX math string to readable HTML using entities.
+%   Handles Greek letters, dots, subscripts, superscripts, and common math.
+
+html = tex;
+
+% \dot{x} -> x&#775; (combining dot above, placed after the content)
+html = regexprep(html, '\\dot\{([^}]+)\}', '$1&#775;');
+
+% \ddot{x} -> x&#776; (combining diaeresis = double dot)
+html = regexprep(html, '\\ddot\{([^}]+)\}', '$1&#776;');
+
+% \hat{x} -> x&#770;
+html = regexprep(html, '\\hat\{([^}]+)\}', '$1&#770;');
+
+% \bar{x} -> x&#772;
+html = regexprep(html, '\\bar\{([^}]+)\}', '$1&#772;');
+
+% \frac{a}{b} -> (a)/(b)
+html = regexprep(html, '\\frac\{([^}]+)\}\{([^}]+)\}', '($1)/($2)');
+
+% \sqrt{x} -> &radic;(x)
+html = regexprep(html, '\\sqrt\{([^}]+)\}', '&radic;($1)');
+
+% Greek letters (common ones)
+greeks = {'alpha','beta','gamma','delta','epsilon','zeta','eta','theta',...
+           'iota','kappa','lambda','mu','nu','xi','pi','rho','sigma',...
+           'tau','upsilon','phi','chi','psi','omega',...
+           'Alpha','Beta','Gamma','Delta','Epsilon','Zeta','Eta','Theta',...
+           'Iota','Kappa','Lambda','Mu','Nu','Xi','Pi','Rho','Sigma',...
+           'Tau','Upsilon','Phi','Chi','Psi','Omega'};
+for i = 1:numel(greeks)
+    g = greeks{i};
+    html = strrep(html, ['\' g], ['&' g ';']);
+end
+
+% Subscripts: _{...} -> <sub>...</sub>
+html = regexprep(html, '_\{([^}]+)\}', '<sub>$1</sub>');
+% Single-char subscript: _x -> <sub>x</sub> (only if not already handled)
+html = regexprep(html, '_([a-zA-Z0-9])', '<sub>$1</sub>');
+
+% Superscripts: ^{...} -> <sup>...</sup>
+html = regexprep(html, '\^\{([^}]+)\}', '<sup>$1</sup>');
+% Single-char superscript: ^x -> <sup>x</sup>
+html = regexprep(html, '\^([a-zA-Z0-9])', '<sup>$1</sup>');
+
+% \cdot -> &middot;
+html = strrep(html, '\cdot', '&middot;');
+
+% \times -> &times;
+html = strrep(html, '\times', '&times;');
+
+% \pm -> &plusmn;
+html = strrep(html, '\pm', '&plusmn;');
+
+% \leq, \geq, \neq
+html = strrep(html, '\leq', '&le;');
+html = strrep(html, '\geq', '&ge;');
+html = strrep(html, '\neq', '&ne;');
+
+% \infty -> &infin;
+html = strrep(html, '\infty', '&infin;');
+
+% \partial -> &part;
+html = strrep(html, '\partial', '&part;');
+
+% Remaining backslash commands that weren't caught — strip the backslash
+html = regexprep(html, '\\([a-zA-Z]+)', '$1');
+
+end
+
+% =========================================================================
 function css = cssBlock()
 %CSSBLOCK Return the CSS for the report
 css = [...
@@ -466,6 +592,9 @@ css = [...
     'th { background: #f5f5f5; }' newline ...
     'img { max-width: 100%; border: 1px solid #ddd; margin: 10px 0; }' newline ...
     '.eq { font-family: "Cambria Math", serif; font-size: 1.1em; margin: 10px 20px; }' newline ...
+    '.eq-numbered { display: flex; align-items: center; background: #fafafa; padding: 8px 15px; border: 1px solid #eee; margin: 6px 0; font-family: "Cambria Math", serif; font-size: 1.1em; }' newline ...
+    '.eq-numbered .eq-body { flex: 1; }' newline ...
+    '.eq-numbered .eq-num { color: #666; font-size: 0.9em; margin-left: 15px; white-space: nowrap; }' newline ...
     'code { background: #f0f0f0; padding: 2px 6px; }' newline ...
     '.note { background: #fff3cd; border-left: 4px solid #ffc107; padding: 10px 15px; margin: 10px 0; }' newline ...
     '.pass { color: #28a745; font-weight: bold; }' newline ...
