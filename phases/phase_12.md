@@ -367,16 +367,28 @@ The report must meet this quality bar:
 
 **Output format:** Generate both HTML and LaTeX. Compile LaTeX to PDF using `compileLaTeX`.
 
-### Step 3: Try to convert LaTeX to PDF
+### Step 3: Ask user if they want a LaTeX PDF report
+
+**MANDATORY: After generating the HTML report and opening it, ask the user:**
+
+> "Would you like a PDF report as well?"
+
+**If yes (or if running in autonomous mode):** Convert the HTML report content to LaTeX and compile to PDF. The LLM reads `report.html`, emits a proper LaTeX document (`report.tex`) with `\begin{align}` equations, `\booktabs` tables, and `\includegraphics` figure references, then compiles:
 
 ```matlab
-texFile = fullfile(pwd, 'output', 'report.tex');
-success = compileLaTeX(texFile);
+% LLM writes report.tex from rpt struct (same data as HTML)
+% Then compile:
+texFile = fullfile(outputDir, 'report.tex');
+compileLaTeX(texFile);
+% Open PDF:
+winopen(fullfile(outputDir, 'report.pdf'));
 ```
+
+**If no:** Skip PDF generation. Document in gate checklist: "PDF skipped (user declined)".
 
 Also open the HTML report:
 ```matlab
-web(fullfile(pwd, 'output', 'report.html'), '-browser');
+web(fullfile(outputDir, 'report.html'), '-browser');
 ```
 
 ---
@@ -425,10 +437,10 @@ Final Deliverable Check:
       If model has subsystems and layoutSignalFlow was NOT called, STOP and call it now.
       `arrangeSystem` alone is NOT acceptable for top-level layout.
 - [ ] report.html exists and opened in browser
-- [ ] report.tex exists; report.pdf generated (or TeX unavailable documented)
+- [ ] User asked "Would you like a PDF report?" — if yes, report.tex + report.pdf generated
 - [ ] Model screenshots are current (taken AFTER layoutSignalFlow, not before)
 - [ ] Report generated via `fillReport` (primary) + `validateReport` passed
-- [ ] [Optional] PDF via `buildRptStruct` + `generateReport` + `compileLaTeX`
+- [ ] [If user said yes to PDF] PDF opened and verified
 - [ ] Standalone `run_validation.m` generated via `writeValidationScript`
 - [ ] Plots include paper figure reproductions (Category 1) + signal coverage (Category 2)
 - [ ] [If reference_data exists] Overlay plots generated via `plotWithReference`
