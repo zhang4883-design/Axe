@@ -115,6 +115,25 @@ These rules override any improvised approach. If in doubt, follow this file.
 - **NEVER** mark PASS for timing/shape without comparing against the paper's figure
 - **ALWAYS** report honest mismatches: "Slower", "Higher overshoot" is more valuable than fake PASS
 
+## API Usage
+- **ALWAYS** read the phase file for calling conventions BEFORE using odeBuilder, fillReport, or any helper
+- **NEVER** guess argument format — check the function header or phase file examples
+- **ALWAYS** inspect odeBuilder output after build: check block names, signal names, port handles
+- **ALWAYS** use bare function syntax `exp(...)` OR LaTeX `\exp{...}` — both work in odeBuilder
+- **ALWAYS** pass raw LaTeX in `rpt.subsystems(i).equations` — fillReport auto-converts to HTML
+- **ALWAYS** populate `rpt.sim_setup` (solver, duration, ICs, notes) — fillReport renders it
+- **ALWAYS** provide `rpt.overview_image` and `rpt.schematic` if the model has them
+
+## Report Delivery Gate
+- **ALWAYS** read the FULL report.html after generation and verify:
+  1. Every section heading has content below it (no empty sections)
+  2. Every `<img src="...">` file exists in figures/ (cross-check with Glob)
+  3. Equations render as readable math (not raw LaTeX backslashes)
+  4. Parameter tables have data rows
+  5. Validation figures match test descriptions
+- **NEVER** declare "done" without this verification pass
+- **NEVER** assume fillReport handled something — verify the output
+
 ## Phase Boundary Rule
 - **ALWAYS** `Read` the phase file BEFORE starting that phase
 - **ALWAYS** re-read current phase file after context compaction
