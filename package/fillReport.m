@@ -11,6 +11,7 @@ function htmlFile = fillReport(outputDir, rpt)
 %
 %   rpt struct fields:
 %     .title          — report title (e.g., '3-DOF Ship Maneuvering Model')
+%     .author         — author line (default: 'xToSimV2 Pipeline')
 %     .source         — source citation (author, year, title, institution)
 %     .date           — date string (default: now)
 %     .solver         — solver name (e.g., 'ode15s')
@@ -80,6 +81,7 @@ function htmlFile = fillReport(outputDir, rpt)
 if nargin < 2, error('fillReport requires outputDir and rpt struct'); end
 if ~isfolder(outputDir), mkdir(outputDir); end
 if ~isfield(rpt, 'date'), rpt.date = datestr(now, 'yyyy-mm-dd HH:MM'); end %#ok<TNOW1,DATST>
+if ~isfield(rpt, 'author'), rpt.author = 'xToSimV2 Pipeline'; end
 
 figDir = fullfile(outputDir, 'figures');
 
@@ -97,6 +99,7 @@ html{end+1} = '';
 % Title
 html{end+1} = sprintf('<h1>%s</h1>', esc(rpt.title));
 html{end+1} = sprintf('<p><em>Built from: %s</em></p>', esc(rpt.source));
+html{end+1} = sprintf('<p><em>Author: %s</em></p>', esc(rpt.author));
 html{end+1} = sprintf('<p><em>Generated: %s by xToSimV2 pipeline</em></p>', esc(rpt.date));
 html{end+1} = '';
 

@@ -34,7 +34,7 @@ function generateReport(outputDir, rpt)
 %     outputDir/report.html — self-contained HTML with base64 images
 %     outputDir/report.tex  — LaTeX source (references figures/ PNGs)
 
-if ~isfield(rpt, 'author'), rpt.author = 'xToSim (Fu Zhang, MathWorks, Claude Code)'; end
+if ~isfield(rpt, 'author'), rpt.author = 'xToSimV2 Pipeline (Fu Zhang, MathWorks)'; end
 if ~isfield(rpt, 'date'), rpt.date = datestr(now, 'mmmm dd, yyyy  HH:MM'); end %#ok<TNOW1,DATST>
 if ~isfield(rpt, 'duration'), rpt.duration = ''; end
 
@@ -689,7 +689,14 @@ if isfield(rpt, 'schematic') && ~isempty(rpt.schematic) && isfile(rpt.schematic)
 end
 if isfield(rpt, 'equations_latex') && ~isempty(rpt.equations_latex)
     for i = 1:numel(rpt.equations_latex)
-        t{end+1} = rpt.equations_latex{i};  % raw LaTeX, already newline-processed
+        eq = rpt.equations_latex{i};
+        % If the string already contains a math environment, emit as-is.
+        % Otherwise wrap in \begin{equation}...\end{equation}.
+        if contains(eq, '\begin{')
+            t{end+1} = eq;
+        else
+            t{end+1} = ['\begin{equation}' newline eq newline '\end{equation}'];
+        end
     end
 end
 

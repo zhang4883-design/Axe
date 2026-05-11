@@ -1,9 +1,13 @@
-function files = saveModelScreenshots(mdl, outputDir)
+function files = saveModelScreenshots(mdl, outputDir, spec)
 %SAVEMODELSCREENSHOTS Save top-level and subsystem screenshots as PNGs.
 %   files = saveModelScreenshots(mdl, outputDir)
+%   files = saveModelScreenshots(mdl, outputDir, spec)
 %
 %   mdl — name of the open Simulink model
 %   outputDir — directory to save PNG files (e.g., 'output/figures')
+%   spec — (optional) spec struct with physical_subsystems. If provided,
+%          automatically adds equation annotations (Phase 12a) before
+%          taking screenshots. This ensures annotations are always visible.
 %
 %   Saves:
 %     outputDir/model_toplevel.png   — top-level model screenshot
@@ -13,9 +17,21 @@ function files = saveModelScreenshots(mdl, outputDir)
 %
 %   Usage:
 %     files = saveModelScreenshots('motor_dq', 'output/figures');
+%     files = saveModelScreenshots('motor_dq', 'output/figures', spec);
+
+if nargin < 3, spec = []; end
 
 if ~isfolder(outputDir)
     mkdir(outputDir);
+end
+
+% Auto-annotate if spec provided (Phase 12a — idempotent)
+if ~isempty(spec)
+    try
+        annotateSubsystems(mdl, spec);
+    catch ME
+        fprintf('saveModelScreenshots: annotation failed (non-fatal): %s\n', ME.message);
+    end
 end
 
 files = {};

@@ -37,6 +37,16 @@ function layoutSignalFlow(mdl, subsystemOrder, sources)
 
 if nargin < 3, sources = []; end
 
+% Normalize inputs: allow cell arrays of strings for subsystemOrder and sources
+if iscell(subsystemOrder) && ~isempty(subsystemOrder) && ischar(subsystemOrder{1})
+    % Already correct format (cell array of names)
+end
+% If sources is a cell array of strings (block names), convert to struct array
+% with auto-detection (no consumer specified — will use auto-detect logic)
+if iscell(sources) && ~isempty(sources) && (ischar(sources{1}) || isstring(sources{1}))
+    sources = [];  % Fall through to auto-detect path below
+end
+
 % Validate model and subsystems exist
 try
     get_param(mdl, 'Handle');
