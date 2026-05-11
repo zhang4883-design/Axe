@@ -239,9 +239,77 @@ copyfile([flatModel '.slx'], [flatModel '_flat.slx']);
 **CRITICAL: Do NOT close or reload the model after this point.** The `c`, `m`, `cellEq` variables contain block handles tied to THIS specific model load session. If you `close_system` + `load_system`, all handles become stale and `createHierarchy` will silently fail. If you accidentally close the model, you must rebuild from scratch.
 
 **Next step depends on pipeline variant:**
-- **Full pipeline (continuous):** Phase 11 (hierarchy), then Phase 8. Do NOT add programmatic blocks to the flat model.
+- **Full pipeline (continuous):** Phase 7b (if `incremental_validation: true`), then Phase 11 (hierarchy), then Phase 8.
 - **Simple path:** Phase 10 directly (flat model IS final). No hierarchy, no Phase 8, no Phase 9.
 - **CPS path:** See Phase 7-CPS below.
+
+---
+
+## Phase 7b: Subsystem Validation (before loop closure)
+
+**Skip if** `spec.incremental_validation == false` (or `spec.subsystem_tests` is empty).
+
+**Purpose:** Verify each subsystem's physics are correct BEFORE wiring controllers. This isolates plant bugs from controller/wiring bugs. If a subsystem fails here, you know the plant equations or parameters are wrong — not the controller.
+
+### 7b.1: Run subsystem tests
+
+Use the `validateSubsystems` helper:
+
+```matlab
+results = validateSubsystems(mdl, spec);
+```
+
+This function:
+1. For each entry in `spec.subsystem_tests`:
+   - Temporarily disconnects the subsystem inputs from the rest of the model
+   - Feeds constant inputs at the values specified in `.inputs`
+   - Simulates for `.duration` seconds
+   - Checks each `.checks` entry against the simulated output
+2. Returns struct array with `.subsystem`, `.test`, `.status` ('pass'/'fail'), `.details`
+
+### 7b.2: Act on results
+
+```matlab
+if all(strcmp({results.status}, 'pass'))
+    fprintf('Phase 7b PASSED: all subsystem tests pass.\n');
+else
+    for i = 1:numel(results)
+        if strcmp(results(i).status, 'fail')
+            fprintf('FAIL: %s — %s\n', results(i).subsystem, results(i).details);
+        end
+    end
+    % Fix plant before proceeding. Max 5 attempts per subsystem.
+end
+```
+
+**If a subsystem test fails:**
+1. The problem is in the plant (equations, parameters, signs, or nondimensionalization) — NOT the controller
+2. Fix the issue (max 5 attempts per subsystem)
+3. Re-run `validateSubsystems` until pass
+4. If 5 attempts exhausted: document in `spec.assumptions`, mark subsystem as `validation_uncertain`, proceed
+
+**Do NOT proceed to Phase 11/8 with failing subsystem tests.** Controller tuning cannot fix a broken plant. The whole point is to catch the error HERE where diagnosis is easy.
+
+### 7b.3: What subsystem tests validate
+
+| Check type | What it proves | Example |
+|---|---|---|
+| `steady_state` | Equilibrium matches paper's operating point | V → 23.646 ft/s at cruise torque |
+| `settling_time` | Time constants/eigenvalues correct | Steering settles in ~6s (1/λ_fast) |
+| `peak` | Transient magnitude correct | Overshoot matches step response |
+| `frequency` | Oscillation frequency correct | Motor electrical frequency |
+| `eigenvalues` | Linearized dynamics match paper | λ₁ = −0.106, λ₂ = −1.769 |
+| `final_value` | Integration over known time matches | Xo(600) = V₀×600 − 3000 = 11188 ft |
+
+### 7b.4: Gate
+
+```
+Phase Gate -- Subsystem validation (7b)?
+- [ ] spec.incremental_validation is true (otherwise skip)
+- [ ] validateSubsystems(mdl, spec) all pass (or documented failures)
+- [ ] Plant bugs fixed BEFORE proceeding to hierarchy/controllers
+- [ ] No sign hacks, no parameter inversions "to make it work"
+```
 
 ---
 
@@ -299,7 +367,7 @@ Verify:
 
 ---
 
-## Gate: After Phase 7 / Before Phase 11 (MANDATORY)
+## Gate: After Phase 7/7b / Before Phase 11 (MANDATORY)
 
 **Skip for simple path** (proceed to Phase 10). **Skip for CPS** (proceed to Phase 8).
 
@@ -309,7 +377,8 @@ Phase Gate -- Flat model ready for hierarchy? (continuous full pipeline only)
 - [ ] Data logging added to all key state and output signals (7c)
 - [ ] Open-loop verification passed (7d): constant inputs at equilibrium,
       states converge to expected values (print actual vs expected)
-- [ ] InitFcn and ICs set (7b) -- model runs with just Play button
+- [ ] InitFcn and ICs set -- model runs with just Play button
+- [ ] [If incremental_validation] Phase 7b subsystem tests all PASS
 - [ ] Flat model saved as backup (<model_id>_flat.slx)
 - [ ] c, m, cellEq variables from builder still in MATLAB workspace
 ```

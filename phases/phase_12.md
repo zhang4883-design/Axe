@@ -10,8 +10,11 @@
 | Function | Call | Key input formats |
 |----------|------|-------------------|
 | `saveModelScreenshots` | `files = saveModelScreenshots(mdl, figDir)` | `mdl`: model name; `figDir`: output directory |
+| `fillReport` | `htmlFile = fillReport(outputDir, rpt)` | `rpt` struct (see below); writes `report.html` (primary method) |
+| `validateReport` | `[pass, issues] = validateReport(rpt)` | `rpt` struct; returns pass=logical, issues=cell array |
+| `writeValidationScript` | `scriptFile = writeValidationScript(outputDir, mdl, tests, spec)` | `tests`: struct array with `.name`, `.stop_time`, `.setup_code`, `.extract_code`, `.plot_code`, `.checks` |
 | `buildRptStruct` | `rpt = buildRptStruct(mdl, spec, tests, figDir, Name, Value)` | `spec.parameters`: struct array with `.name`, `.value`, `.unit` (same format as spec JSON); `tests`: struct array `.name/.expected/.simulated/.unit/.source`; NV pairs: `'duration'`, `'comparison'` (struct `.components/.deviations`), `'figures'` (cell array of explicit figure paths from `autoPlotValidation`) |
-| `generateReport` | `generateReport(outputDir, rpt)` | `rpt` struct from `buildRptStruct`; writes `report.html` + `report.tex` |
+| `generateReport` | `generateReport(outputDir, rpt)` | `rpt` struct from `buildRptStruct`; writes `report.html` + `report.tex` (legacy path) |
 | `compileLaTeX` | `success = compileLaTeX(texFile)` | `texFile`: full path to `.tex` file; returns boolean |
 | `validateSpec` | `[isValid, issues] = validateSpec(spec)` | `spec` needs: `.paper_id`, `.chapter_id`, `.section_id`, `.model_name`, `.model_type`, `.states` (struct array `.name`), `.parameters` (struct array `.name/.value`), `.equations_raw_latex`, `.status` |
 
@@ -120,17 +123,99 @@ Generate **both** an HTML report and a LaTeX report.
 
 ### Step 1: Save model screenshots
 
+**Figure directory convention (CRITICAL):** All figures (Phase 10c plots AND model screenshots) MUST be saved to `fullfile(outputDir, 'figures')`. The `fillReport` helper generates `<img src="figures/...">` relative to `outputDir/report.html`. Using any other subdirectory (e.g., `docs/figures`) will cause broken image links in the report.
+
 Simulation PNGs were already saved in Phase 10c -- do NOT regenerate. Capture model screenshots:
 
 ```matlab
-screenshotFiles = saveModelScreenshots('model_name', fullfile(outputDir, 'figures'));
+figDir = fullfile(outputDir, 'figures');  % MUST match Phase 10c figDir
+screenshotFiles = saveModelScreenshots('model_name', figDir);
 ```
 
 This saves `fig_model.png` (top-level) plus `fig_<SubsystemName>.png` for each subsystem.
 
-### Step 2: Build rpt struct and generate report
+### Step 2: Generate report — PRIMARY method: `fillReport` (narrative HTML)
 
-**Use `buildRptStruct` helper (MANDATORY) to construct the rpt struct:**
+**Use `fillReport` for the primary HTML report (MANDATORY).** This produces a narrative-quality document matching the skill_test quality bar. The LLM fills a struct; the helper renders fixed-structure HTML.
+
+```matlab
+rpt.title = '3-DOF Ship Maneuvering Model (RDS-2010)';
+rpt.source = 'Poor, C.A. (1996), SIMULINK Modeling of a Marine Autopilot, NPS Thesis';
+rpt.introduction = 'One-paragraph introduction describing what the model covers.';
+
+% Subsystem descriptions (equations + parameters + notes)
+rpt.subsystems(1).name = 'PropulsionDynamics';
+rpt.subsystems(1).eq_ref = 'Eq 10a-b';
+rpt.subsystems(1).equations = {'V&#775; = K<sub>1</sub>N<sup>2</sup> &minus; K<sub>2</sub>V<sup>2</sup>'};
+rpt.subsystems(1).parameters = struct('name', {'K1','K2'}, 'value', {'3.441','0.0139'}, 'source', {'HYDROGEN.M','HYDROGEN.M'});
+rpt.subsystems(1).notes = 'Gas turbine propulsion from Tozzi (1973)';
+
+% Signal flow and interconnections
+rpt.signal_flow = 'CommandGen &rarr; Rudder &rarr; Steering &rarr; EarthPosition &rarr; CommandGen';
+rpt.interconnections = struct('source',{'Rudder'},'signal',{'delta'},'destination',{'Steering'},'notes',{'rad'});
+
+% Simulation setup
+rpt.sim_setup.solver = 'ode15s (variable step, stiff)';
+rpt.sim_setup.duration = '600 seconds';
+rpt.sim_setup.initial_conditions = {'V0=23.646 ft/s', 'Xo=-3000 ft'};
+rpt.sim_setup.notes = 'All parameters loaded via InitFcn';
+
+% Tests (MINIMUM 3, must include primary_scenario, must include comparison table)
+rpt.tests(1).name = 'Straight-Line Test';
+rpt.tests(1).description = 'Zero heading error, 14 knots, heading 000.';
+rpt.tests(1).results = {'Xo(600) = 11187.6 ft (expected: 11187.6) -- <span class="pass">exact match</span>'};
+rpt.tests(1).figure = 'straight_line_validation.png';
+rpt.tests(1).caption = 'Figure 1: Straight-line validation.';
+% ... (test 2, test 3 with comparison table for primary scenario)
+
+rpt.tests(3).comparison = struct('metric',{'Lateral crossing'},'paper',{'~100-150s'},'simulated',{'~587s'},'match',{'Slower'});
+
+% Ambiguities
+rpt.ambiguities = {'Sign convention: psi_dot = -rpri*UoL per Cpri = [1 0; 0 -1]'};
+
+% Model screenshot
+rpt.model_figure = 'model_toplevel.png';
+
+% Files
+rpt.files = {'model.slx -- hierarchical model', 'figures/ -- validation plots'};
+
+% === OPTIONAL ADVANCED SECTIONS (include when data available) ===
+
+% Parameter provenance (if spec has detailed parameter tracing)
+% rpt.parameter_provenance = struct('name',{'T1','T2'},'value',{'107.3','18.5'}, ...
+%     'unit',{'s','s'},'formula',{'T1_prime*L/U0','T2_prime*L/U0'}, ...
+%     'source_line',{'HYDROGEN.M line 42','HYDROGEN.M line 43'});
+
+% Subsystem validation (from Phase 7b results)
+% rpt.subsystem_validation = struct('subsystem',{'Steering'},'test',{'Open-loop step'}, ...
+%     'expected',{'tau=6s'},'result',{'tau=6.2s'},'status',{'PASS'});
+
+% Sensitivity analysis (from Phase 10l results)
+% rpt.sensitivity = sensResults;  % struct array from sensitivityAnalysis()
+% rpt.sensitivity_meta = struct('metric_name','Yo settling time','delta',0.10, ...
+%     'figure','sensitivity_tornado.png');
+
+% Validate and generate
+[pass, issues] = validateReport(rpt);
+assert(pass, 'Report validation failed: %s', strjoin(issues, '; '));
+fillReport(outputDir, rpt);
+```
+
+**Post-generation validation (MANDATORY):**
+```matlab
+[pass, issues] = validateReport(rpt);
+if ~pass
+    fprintf('Report validation FAILED:\n');
+    for i = 1:numel(issues), fprintf('  %s\n', issues{i}); end
+    % Fix issues before proceeding
+end
+```
+
+### Step 2-ALT: Legacy `generateReport` path (PDF only)
+
+**If PDF output is needed**, use the legacy path in addition to `fillReport`:
+
+**Use `buildRptStruct` helper to construct the rpt struct:**
 ```matlab
 rpt = buildRptStruct(mdl, spec, tests, figDir, 'duration', '~8 min', ...
     'comparison', compStruct, 'figures', figFiles);
@@ -163,14 +248,15 @@ generateReport(outputDir, rpt);
 |---------|---------------|---------|
 | **Source Citation** | **Source** | **Paper title, authors, journal, year. MANDATORY for document-mode builds.** |
 | Abstract | Abstract | 3-5 sentences: what model, states, subsystems, validation |
-| Model Structure | 1. Model Structure | Table (subsystem, function, equations) + **model screenshot** |
+| Model Structure | 1. Model Structure | Table (subsystem, function, equations) + signal flow table + **model screenshot** |
 | Equations | 2. Governing Equations | **Subsystem sub-headers** with numbered LaTeX equations |
 | Parameters | 3. Parameters | Table with name, value, unit, description |
 | **Comparison with Source** | **4. Comparison with Source** | **Component mapping table**, command generator/controller deviations, **simulation comparison table** (expected vs simulated for each metric) |
-| Validation | 5. Validation Results | Multiple test scenario tables with Expected/Simulated/Status |
+| Validation | 5. Validation Results | **5.1 Per-subsystem (open-loop)** + **5.2 System (closed-loop)** tables |
 | Figures | 6. Simulation Results | One figure per domain. **Every caption must cite the paper figure** |
 | Overall | 7. Overall Result | Component-level PASS/CLOSE/FAIL table + one-line summary |
-| Files | 8. Files | Table of output files |
+| **Ambiguities** | **8. Ambiguities and Decisions** | Numbered list of all non-obvious choices made during the build |
+| Files | 9. Files | Table of output files |
 
 **Section 4 (Comparison with Source) is MANDATORY for document-mode builds.** It must include:
 - A table mapping every thesis/paper component to the corresponding model block
@@ -223,6 +309,27 @@ If `rpt.photo` is not set, the report will have no first image — this is the m
 - `rpt.parameters` -- struct array. **Units must be proper LaTeX:** use `\\Omega` not `Omega`, `\\text{mH}` not `mH`, `\\text{kg}\\cdot\\text{m}^2` not `kg*m^2`. Use display values as the user would write them (e.g., `0.8` mH not `8.0000e-04` H).
 - `rpt.figures` -- struct array with `.path`, `.caption`, `.label`. Captions must reference paper figures. **Include ALL simulation figures from Phase 10c** (minimum 4 for a 5-state model).
 - `rpt.tests` -- struct array from `evaluateTests`. **Group by scenario with separate section headers.** Include paper values. Must have at least 3 test scenarios (per Phase 10a rule).
+- `rpt.interconnections` -- auto-populated by `buildRptStruct` from `spec.physical_subsystems`. Renders a Source→Signal→Destination table in Section 1.
+- `rpt.ambiguities` -- auto-populated from `spec.ambiguities`. Cell array of strings. Each entry documents one non-obvious decision made during the build.
+- `rpt.subsystem_validation` -- set manually from Phase 7b results. Struct array with `.subsystem`, `.test`, `.signal`, `.expected`, `.actual`, `.status`. Renders in Section 5.1 (before closed-loop validation).
+
+**After `buildRptStruct`, set `rpt.subsystem_validation` from Phase 7b results:**
+```matlab
+% If Phase 7b was run, capture results for the report
+if exist('svResults', 'var') && ~isempty(svResults)
+    for i = 1:numel(svResults)
+        for c = 1:numel(svResults(i).checks)
+            k = numel(rpt.subsystem_validation) + 1;
+            rpt.subsystem_validation(k).subsystem = svResults(i).subsystem;
+            rpt.subsystem_validation(k).test = svResults(i).test;
+            rpt.subsystem_validation(k).signal = svResults(i).checks(c).signal;
+            rpt.subsystem_validation(k).expected = num2str(svResults(i).checks(c).expected);
+            rpt.subsystem_validation(k).actual = num2str(svResults(i).checks(c).actual);
+            rpt.subsystem_validation(k).status = char(string(svResults(i).checks(c).pass == true, 'pass', 'fail'));
+        end
+    end
+end
+```
 
 ### Report quality standard
 
@@ -320,8 +427,11 @@ Final Deliverable Check:
 - [ ] report.html exists and opened in browser
 - [ ] report.tex exists; report.pdf generated (or TeX unavailable documented)
 - [ ] Model screenshots are current (taken AFTER layoutSignalFlow, not before)
-- [ ] Report generated via `buildRptStruct` + `generateReport` (not hand-built)
-- [ ] Plots generated via `autoPlotValidation` (not manual figure/plot calls)
+- [ ] Report generated via `fillReport` (primary) + `validateReport` passed
+- [ ] [Optional] PDF via `buildRptStruct` + `generateReport` + `compileLaTeX`
+- [ ] Standalone `run_validation.m` generated via `writeValidationScript`
+- [ ] Plots include paper figure reproductions (Category 1) + signal coverage (Category 2)
+- [ ] [If reference_data exists] Overlay plots generated via `plotWithReference`
 - [ ] [Full only] Equation annotations added to subsystems (12a)
 - [ ] [Document mode] Source comparison section included in report (Section 4)
 - [ ] **Self-review (12f) completed — no blank sections, no missing tables**

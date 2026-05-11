@@ -22,7 +22,7 @@ You are NOT a recipe follower. You are an engineer who makes judgment calls abou
 |----------|-------------|
 | 1, 1-D, 2, 3 | `phases/phase_01_03.md` |
 | 4, 5 | `phases/phase_04_05.md` |
-| 6, 7, 7-CPS | `phases/phase_06_07.md` |
+| 6, 7, 7b, 7-CPS | `phases/phase_06_07.md` |
 | 8, 9 | `phases/phase_08_09.md` |
 | 10 | `phases/phase_10.md` |
 | 11 | `phases/phase_11.md` |
@@ -114,15 +114,26 @@ run(fullfile(SKILL_DIR, 'setup.m'));
 
 ## Pipeline Variants
 
-| Variant | When | Execution order |
-|---------|------|-----------------|
-| **Simple** | <=5 states, 0 algebraic, 0 programmatic, 1 section | 1-4 -> 5 -> 7 -> 10 -> 12 |
-| **Full, single-section** | Most papers | 1-4 -> 5 -> 7 -> **11** -> **8** -> 9 -> 10 -> 12 |
-| **Full, multi-section** | Multi-chapter thesis | 1-4 -> 5 -> **6** -> 7 -> **11** -> **8** -> 9 -> 10 -> 12 |
-| **Bottom-up composition** | >10 equations, >3 subsystems | 1-4 -> 5 -> **6-BU** -> **8** -> 9 -> 10 -> 12 |
-| **CPS/hybrid** | Distinct operating modes | 1-4 -> 5 -> 7 (odeBuilder_cps) -> **8** -> **9** -> 10 -> 12 |
+**The LLM decides the pipeline variant at the end of Phase 4**, after reading the full paper. The table below is guidance — not a hard rule. Use engineering judgment.
+
+| Variant | Typical use case | Execution order |
+|---------|-----------------|-----------------|
+| **Simple** | One ODE block, no hierarchy in paper, no controllers | 1-4 -> 5 -> 7 -> 10 -> 12 |
+| **Full, single-section** | Paper shows distinct subsystem blocks or has controllers | 1-4 -> 5 -> 7 -> **7b** -> **11** -> **8** -> 9 -> 10 -> 12 |
+| **Full, multi-section** | Multi-chapter thesis with separate derivation sections | 1-4 -> 5 -> **6** -> 7 -> **7b** -> **11** -> **8** -> 9 -> 10 -> 12 |
+| **Bottom-up composition** | Many tightly-coupled subsystems, paper builds piece by piece | 1-4 -> 5 -> **6-BU** -> **7b** -> **8** -> 9 -> 10 -> 12 |
+| **CPS/hybrid** | Distinct operating modes, switching logic | 1-4 -> 5 -> 7 (odeBuilder_cps) -> **7b** -> **8** -> **9** -> 10 -> 12 |
 
 **Key ordering:** Phase 11 (hierarchy) runs BEFORE Phase 8 (programmatic blocks).
+**Phase 7b** (subsystem validation) runs when `spec.incremental_validation == true` (paper provides intermediate data). Skipped when `spec.subsystem_tests` is empty.
+
+### Pipeline decisions are LLM-driven
+
+The LLM decides the pipeline path at the end of Phase 4, after reading the full paper. There are NO automatic rules (state count, equation count, etc.) — the LLM assesses the paper's structure and makes a judgment call:
+
+1. **Pipeline variant** — Does the paper show a block diagram with subsystems? → Full. One equation block with no controllers? → Simple. Mode switching? → CPS. The paper's presentation drives the choice.
+2. **Incremental validation** — `true` if paper provides per-subsystem data (DEFAULT when `subsystem_tests` non-empty)
+3. **Controller strategy** — `'replicate'` (follow paper's block diagrams exactly) or `'derive'` (design from scratch)
 
 ---
 
@@ -130,7 +141,7 @@ run(fullfile(SKILL_DIR, 'setup.m'));
 
 **Auto-decide the source path:**
 
-1. **Document mode** — If input is a file path (PDF, .tex, .docx, .png) -> extract equations from document (Phases 1-3)
+1. **Document mode** — If input is a file path (PDF, .tex, .docx, .png) -> extract equations AND all artifacts from document (Phases 1-3). Artifacts include: equations, parameter tables, code listings (any language), block diagrams, result plots, algorithms, data arrays.
 2. **Derivation mode** — If input describes a system ("build a DC motor", "F-14 model") -> derive equations from first principles (Phase 1-D)
 3. **Ambiguous** — Ask only if both are plausible
 
@@ -142,6 +153,7 @@ run(fullfile(SKILL_DIR, 'setup.m'));
 |-------|---------------|---------|
 | 7a | `[c, m, cellEq] = odeBuilder(eqStr, mdl, 'Params', params, 'IC', ic)` | Build flat model |
 | 7c | `addSignalLogging(mdl, spec, 'flat')` | Log signals |
+| 7b | `validateSubsystems(mdl, spec)` | Per-subsystem physics check (if `incremental_validation`) |
 | 11c | `createHierarchy(mdl, c, m, cellEq, subs)` | Create subsystems |
 | 11c | `cleanupHierarchy(mdl)` | Dedup inports, fix wiring |
 | 11d | `verifyConnections(mdl)` | Verify all ports connected |
@@ -149,12 +161,17 @@ run(fullfile(SKILL_DIR, 'setup.m'));
 | 11i | `layoutSignalFlow(mdl, chain, sources)` | Position subsystems |
 | 8c | `addProgrammaticBlocks(mdl, blocks)` | Add Phase 8 blocks |
 | 8e | `layoutSignalFlow(mdl, chain, sources)` | Re-layout after Phase 8 |
-| 10 | `evaluateTests(tests)` | Score PASS/CLOSE/FAIL |
-| 10c | `autoPlotValidation(mdl, simOut, spec, figDir)` | Generate validation plots |
-| 12e | `buildRptStruct(mdl, spec, tests, figDir, 'figures', figFiles)` | Build report struct |
+| 10 | `evaluateTests(tests, 'Setpoints', sp)` | Score PASS/CLOSE/FAIL + anti-circular |
+| 10c | `autoPlotValidation(mdl, simOut, spec, figDir)` | Generate signal coverage plots |
+| 10j | `plotWithReference(simData, refData, opts)` | Paper figure overlay (if reference_data) |
+| 10k | `verifyLinearization(A, paperEigs)` | Eigenvalue check (only if CLOSE/FAIL) |
+| 10l | `sensitivityAnalysis(mdl, params, metric)` | Sensitivity (only if CLOSE/FAIL) |
+| 10m | `writeValidationScript(outputDir, mdl, tests, spec)` | Standalone reproducible script |
+| 11 post | `verifyOutportCompleteness(mdl, spec)` | All states + scenario signals accessible |
 | 12e | `saveModelScreenshots(mdl, figDir)` | Save model PNGs |
-| 12e | `generateReport(outputDir, rpt)` | Generate HTML + LaTeX |
-| 12e | `compileLaTeX(texFile)` | Compile to PDF |
+| 12e | `fillReport(outputDir, rpt)` | Generate narrative HTML report |
+| 12e | `[pass,issues] = validateReport(rpt)` | Verify report quality |
+| 12e | `compileLaTeX(texFile)` | Compile to PDF (optional) |
 
 ---
 
@@ -256,14 +273,22 @@ xToSimV2/
 │   ├── internalizeSubsystemFeedback.m
 │   ├── layoutSignalFlow.m
 │   ├── addProgrammaticBlocks.m
-│   └── verifyConnections.m
+│   ├── verifyConnections.m
+│   └── verifyOutportCompleteness.m  # All states + scenario signals have outports
 ├── validate/           # Testing, verification
 │   ├── evaluateTests.m
+│   ├── validateSubsystems.m    # Phase 7b: per-subsystem physics check
+│   ├── plotWithReference.m     # Sim vs paper overlay plots
+│   ├── verifyLinearization.m   # Eigenvalue/pole verification
+│   ├── sensitivityAnalysis.m   # Parameter sensitivity (tornado chart)
 │   ├── validateHandles.m
 │   ├── validateExtraction.m
 │   └── validateSpec.m
 ├── package/            # Deliverable generation
-│   ├── generateReport.m
+│   ├── fillReport.m          # Narrative HTML report (primary)
+│   ├── validateReport.m      # Report quality gate
+│   ├── writeValidationScript.m # Standalone run_validation.m generator
+│   ├── generateReport.m      # Legacy HTML+LaTeX (for PDF)
 │   ├── buildRptStruct.m
 │   ├── compileLaTeX.m
 │   ├── autoPlotValidation.m

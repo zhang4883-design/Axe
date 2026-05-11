@@ -60,6 +60,21 @@ Common programmatic components:
 
 **Rule: Build ALL components as visible Simulink blocks.** Never hide signal generation inside InitFcn. InitFcn should only contain parameter assignments and ICs. `From Workspace` blocks are acceptable only for externally-provided test data.
 
+### 8a-scenario: Command/Reference Generation (MANDATORY if spec.primary_scenario.requires includes it)
+
+**If `spec.primary_scenario` exists and its `requires` field includes command/reference generation (e.g., `"command_generation"`, `"speed_control"`, `"trajectory_planning"`), you MUST build it in Phase 8.** This is NOT optional -- without it, the model cannot reproduce the paper's primary scenario in Phase 10.
+
+**Implementation approach:**
+1. Read `spec.primary_scenario` to understand what the command generator needs as inputs/outputs
+2. Build as a **MATLAB Function block** (complex logic with if/else, phase switching) or **Subsystem with standard blocks** (simple gain + saturation)
+3. Wire feedback signals from `spec.primary_scenario.feedback_signals` as inputs
+4. Wire outputs to the appropriate control inputs (heading command, speed command, etc.)
+5. If the paper uses lookup tables (which are not available), implement a simplified continuous approximation
+
+**The command generator does NOT need to match the paper exactly.** A simplified version that produces qualitatively correct behavior (right direction, right magnitude, stable) is acceptable. Document simplifications in `spec.ambiguities`.
+
+**Phase gate check:** Before declaring Phase 8 complete, verify: "Can the model run the primary scenario?" If `primary_scenario` requires command generation and it's not built, Phase 8 is NOT complete.
+
 ### 8b: Block selection — discovery and validation tools
 
 **The LLM selects blocks using training knowledge + runtime verification.** Three helper tools support this process:
@@ -100,7 +115,30 @@ blocks(k).params = struct('VariableDelayType','Variable transport delay','Maximu
 - Blocks you haven't used before in this conversation
 - NOT needed for single-input blocks (Gain, Saturation — LLM knows these well)
 
-### 8b-ii: Implementation rules
+### 8b-ii: Controller structural fidelity (MANDATORY for `controller_strategy: 'replicate'`)
+
+**If the paper provides a block diagram or explicit transfer function for a controller, replicate its exact structure.** Do not substitute:
+- A static gain for a first-order lag
+- A PD for a PI or first-order integrator
+- A continuous controller for a discrete one
+- A MATLAB Function block for what the paper shows as an integrator chain
+
+**Why this is critical:** Controller gains are designed FOR the paper's structure. `Kg' = 4.95` inside `δ̇ = Kg'·(e - δ)` means something completely different from `δ = Kg'·e`. The parameters become meaningless inside a different topology. If you change the controller structure, you invalidate every parameter the paper provides.
+
+**Consequences of violating this rule:**
+- Sign errors that don't exist in the original (requiring parameter hacks to fix)
+- Stability problems requiring invented damping terms (like artificial rate feedback)
+- Validation that "passes" only because the controller was retuned — proving nothing about the model
+
+**When `controller_strategy: 'replicate'`:**
+1. Read the paper's block diagram for the controller (Fig number recorded in `spec.artifacts`)
+2. Identify each block: integrator, saturation, rate limiter, gain, summing junction
+3. Build those EXACT blocks in Simulink (not a MATLAB Function approximation)
+4. Use the paper's gain values directly — they should "just work" with original plant parameters
+
+**When `controller_strategy: 'derive'`:** You design the controller. Document your choices. The paper's parameters may not apply.
+
+### 8b-iii: Implementation rules
 
 1. **Waveform data in InitFcn, not inline.** Time-varying signals defined as `timeseries` in InitFcn.
 2. **MATLAB Function block code from the math.** Write transform equations directly from the source.
@@ -275,6 +313,8 @@ Phase Gate -- Programmatic blocks added and sign analysis complete?
 - [ ] Component registry check PASSED (8d): ALL components at 'built' or 'build_failed'
 - [ ] No components remain at status 'planned'
 - [ ] Any 'build_failed' components documented in spec.assumptions with audit trail
+- [ ] [SCENARIO] If spec.primary_scenario.requires includes command generation: BUILT
+- [ ] [SCENARIO] Model can run the primary scenario (all feedback signals accessible)
 - [ ] Re-layout complete (8e) -- model is visually clean
 - [ ] Full sign chain documented for every feedback loop (9a)
 - [ ] Loops closed incrementally, stability verified at each step (9b)

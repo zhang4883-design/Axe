@@ -370,6 +370,11 @@ function aliases = generateAliases(name)
         aliases{end+1} = upper(name);
     end
 
+    % Rule 5: odeBuilder naming conventions
+    %   Integrator outputs are named <state>1, algebraic outputs <name>out
+    aliases{end+1} = [name '1'];
+    aliases{end+1} = [name 'out'];
+
     aliases = unique(aliases, 'stable');
 end
 

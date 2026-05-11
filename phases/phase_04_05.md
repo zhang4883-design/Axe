@@ -105,14 +105,33 @@ Update `equations_normalized_latex` in the spec JSON. Do NOT write a separate `e
 
 Update spec status to `normalized`.
 
-### Phase 4 exit: Lock pipeline variant
+### Phase 4 exit: Pipeline decisions (LLM-driven)
 
-Before proceeding to Phase 5, evaluate simple path eligibility:
+At this point you have read the entire paper, extracted all equations, parameters, block diagrams, and validation data. You make the pipeline decisions based on what you learned. Record each decision with a one-line justification in `spec.pipeline_decisions`.
+
+**Decision 1: Pipeline variant** (record in `spec.pipeline`):
 
 - `'simple'` -- if ALL 6 criteria are met (<=5 states, 0 algebraic, 0 programmatic, 1 section, not CPS, 0 external feedback loops)
 - `'full'` -- otherwise (including CPS/hybrid, which is always full)
 
-Record this in the spec JSON now. All subsequent gates and skip decisions depend on this field.
+**Decision 2: Subsystem validation** (record in `spec.incremental_validation`):
+
+- `true` -- DEFAULT when `spec.subsystem_tests` is non-empty (paper provides intermediate data)
+- `false` -- when `spec.subsystem_tests` is empty (paper provides no intermediate data)
+
+If `true`, Phase 7b will run subsystem validation before hierarchy/controller build.
+
+**Decision 3: Controller strategy** (record in `spec.controller_strategy`):
+
+- `'replicate'` -- DEFAULT when paper provides block diagrams or explicit controller equations. Build the paper's exact structure (first-order lag, integrator chain, look-up table — whatever is shown).
+- `'derive'` -- Only when paper describes control objectives but not implementation. You design the controller.
+
+**Defaults apply unless you explicitly opt out with justification:**
+- DEFAULT: If paper has block diagrams for controllers → `replicate`
+- DEFAULT: If model has feedback (Phase 8 components) AND paper provides subsystem data → `incremental_validation: true`
+- OPT-OUT: requires one-line justification recorded in `spec.pipeline_decisions`
+
+Record all decisions in the spec JSON now. All subsequent gates depend on these fields.
 
 ---
 

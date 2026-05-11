@@ -351,6 +351,28 @@ save_system(mdl);
 assert(verifyConnections(mdl), 'Fix connections before Phase 8');
 ```
 
+### Outport Completeness Check (MANDATORY)
+
+**After hierarchy creation, verify all states and scenario signals are accessible:**
+
+```matlab
+[pass, missing] = verifyOutportCompleteness(mdl, spec);
+if ~pass
+    % Add missing outports before proceeding
+    for i = 1:numel(missing)
+        fprintf('  MISSING: %s/%s — %s\n', missing(i).subsystem, missing(i).signal, missing(i).reason);
+    end
+    % Fix: add Outport blocks inside subsystems, wire from integrator outputs
+end
+```
+
+**Why this matters:** Dead-end states (integrators with no outport) cannot be used for:
+- Feedback to command generators (Phase 8)
+- Validation plotting (Phase 10)
+- Paper figure reproduction
+
+If `spec.scenario_signals` lists `["Xo", "Yo"]` but EarthPosition has no outports for these, the primary scenario CANNOT be implemented. Catch this HERE, not in Phase 10.
+
 ```
 Phase 11 Complete -- Ready for Phase 8?
 - [ ] Connection audit PASSED (all ports connected)
@@ -360,6 +382,7 @@ Phase 11 Complete -- Ready for Phase 8?
 - [ ] Self-feedback internalized
 - [ ] LLM-driven port naming done (11c-name): all ports have physical signal names
 - [ ] Port counts match physical expectation (print table)
+- [ ] Outport completeness PASSED: all states + scenario_signals accessible
 - [ ] Signal-flow layout: subsystems ordered left-to-right
 - [ ] Open-loop simulation matches flat model (max diff < 1e-6)
 ```

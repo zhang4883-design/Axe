@@ -117,13 +117,18 @@ function nLogged = logFlatIntegrators(mdl, spec)
 
         outPort = ph.Outport(1);
 
-        % Check if already logged
+        % Enable data logging on this port (or fix name if already logged)
         if isAlreadyLogged(outPort)
-            fprintf('  addSignalLogging: %s already logged, skipping\n', stateName);
-            continue;
+            % Already logged — ensure custom name is correct
+            currentName = get_param(outPort, 'DataLoggingName');
+            currentMode = get_param(outPort, 'DataLoggingNameMode');
+            if strcmp(currentMode, 'Custom') && strcmp(currentName, stateName)
+                fprintf('  addSignalLogging: %s already logged correctly, skipping\n', stateName);
+                continue;
+            end
+            % Fix the name (odeBuilder may have logged with block name e.g. 'V1')
+            fprintf('  addSignalLogging: %s logged but name was "%s", fixing\n', stateName, currentName);
         end
-
-        % Enable data logging on this port
         set_param(outPort, 'DataLogging', 'on');
         set_param(outPort, 'DataLoggingName', stateName);
         set_param(outPort, 'DataLoggingNameMode', 'Custom');
@@ -185,13 +190,16 @@ function nLogged = logHierarchicalOutputs(mdl, spec)
             outPort = ph.Outport(j);
             sigName = outports{j};
 
-            % Check if already logged
+            % Enable data logging (or fix name if already logged with wrong name)
             if isAlreadyLogged(outPort)
-                fprintf('  addSignalLogging: %s/%s already logged, skipping\n', ssName, sigName);
-                continue;
+                currentName = get_param(outPort, 'DataLoggingName');
+                currentMode = get_param(outPort, 'DataLoggingNameMode');
+                if strcmp(currentMode, 'Custom') && strcmp(currentName, sigName)
+                    fprintf('  addSignalLogging: %s/%s already logged correctly, skipping\n', ssName, sigName);
+                    continue;
+                end
+                fprintf('  addSignalLogging: %s/%s logged but name was "%s", fixing\n', ssName, sigName, currentName);
             end
-
-            % Enable data logging
             set_param(outPort, 'DataLogging', 'on');
             set_param(outPort, 'DataLoggingName', sigName);
             set_param(outPort, 'DataLoggingNameMode', 'Custom');

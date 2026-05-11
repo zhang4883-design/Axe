@@ -120,11 +120,127 @@ If all else fails, ask the user: "PDF extraction tools are not available. Can yo
 
 **Multiple files** -- Read all of them and cross-reference.
 
-### 1b: Read block diagrams and figures
+### 1a-ii: Understand the Paper (Before Extracting Anything)
+
+**After reading the source, form a high-level mental model BEFORE classifying artifacts or extracting equations.** This is how an engineer reads — you understand the goal, then extract what matters.
+
+Answer these questions (hold in working memory, no tool calls needed):
+
+1. **What is this system?** — Physical domain, application, scale (e.g., "3-DOF surface ship, TSSE program frigate, 409 ft LOA")
+2. **What is the goal?** — What the author is trying to demonstrate or control (e.g., "autopilot for underway replenishment station-keeping at 130 ft lateral separation")
+3. **What is the plant?** — The physical dynamics being modeled (e.g., "nondimensional surge/sway/yaw + propulsion shaft dynamics")
+4. **What is the controller?** — How the system is controlled (e.g., "PD heading controller + speed controller with torque input")
+5. **What does success look like?** — What the paper shows in its results as "working" (e.g., "ship converges to station in ~420s, maintains heading within ±10 deg")
+6. **How is the paper organized?** — Which chapters/sections carry which information (e.g., "Ch.2 = equations, Ch.3 = Simulink architecture, Ch.4 = results, Appendix A = parameter code")
+
+**Why this matters for extraction:**
+- **Equation selection:** Knowing the goal tells you which equations are the "final product" vs derivation scaffolding. If the goal is autopilot simulation, the state-space matrices matter more than the strip-theory derivation that computed them.
+- **Parameter relevance:** 80 variables in a code appendix, but you only need the 15 that appear in the model equations.
+- **Validation targets:** Knowing "success = converge to 130 ft" tells you what to check in Phase 10 — not just "plot all states."
+- **Architecture decisions:** Knowing plant vs controller separation helps Phase 11 hierarchy.
+- **Sign conventions and physics:** Understanding the physical scenario catches errors early (e.g., "rudder to port should increase sway to starboard in SNAME convention").
+
+**This comprehension step applies to ALL source types** — not just theses. Even a 6-page journal paper benefits from 30 seconds of "what is this about?" before extracting. The comprehension is especially critical for:
+- Multi-chapter theses (different chapters serve different roles)
+- Papers with complex controller architectures
+- Papers where the math looks routine but the physical scenario has subtleties (sign conventions, nondimensionalization bases, coordinate frame choices)
+
+### 1b: Identify ALL Artifacts in the Source
+
+During the initial scan (text read or vision pass), classify every information-bearing section. Not just equations — every artifact that could feed the build.
+
+| Artifact type | How to recognize | Value to the build |
+|---|---|---|
+| **Equations** | Numbered math expressions, derivation sections | ODE/algebraic model core (Phase 7) |
+| **Parameter tables** | "Table 2: Coefficients", tabular data | InitFcn values (Phase 3) |
+| **Block diagrams** | System architecture figures, labeled subsystems | Hierarchy decisions (Phase 11) |
+| **Result plots** | Time-series figures, "Fig. X shows..." | Validation targets (Phase 10) |
+| **Code listings** | Monospace blocks, `%`/`//`/`#` comments, assignment syntax | Parameters, algorithms, control laws |
+| **Algorithm descriptions** | Pseudocode, numbered procedure steps | MATLAB Function block logic (Phase 8) |
+| **Data arrays** | Lookup tables, coefficient vectors, calibration curves | From Workspace / lookup blocks |
+
+**Produce an artifact inventory** (held in working memory, recorded in spec):
+
+```
+Artifacts found:
+  [equations]      pp. 8-15     Steering ODEs, propulsion, kinematics
+  [table]          p. 7         Nondimensional coefficients (Table 2.1)
+  [block_diagram]  p. 18        Simulink model architecture (Fig 5)
+  [result_plot]    pp. 35-41    Trajectory responses (Figs 14-23)
+  [code:matlab]    pp. 45-54    HYDROGEN.M — parameter computation
+  [code:matlab]    pp. 55-58    CSGEN.M — hull geometry preprocessing
+  [code:c]         pp. 60-62    Controller implementation
+```
+
+**Every artifact type feeds a specific downstream phase.** The inventory ensures nothing is missed — especially code appendices, which are the #1 source of parameter values in theses.
+
+### 1b-ii: Read block diagrams and figures
+
 Pay special attention to:
 - **Block diagrams** -- system architecture and subsystem connections
 - **System figures** -- free body diagrams, circuit schematics, flow diagrams
 - **Result plots** -- note axis labels, scales, curve shapes, approximate values (validation targets)
+
+### 1b-iii: Read code listings and appendices
+
+**Code listings appear in papers, theses, appendices, and supplementary material.** They can be ANY language (MATLAB, C, Python, Fortran, pseudocode). They serve multiple roles:
+
+| Role | Example | How it feeds the build |
+|------|---------|----------------------|
+| **Parameter computation** | Script computing hydrodynamic derivatives from hull geometry | Run → use outputs as ground-truth InitFcn values |
+| **Algorithm/control law** | C function for autopilot, PID implementation | Translate to MATLAB Function block (Phase 8) |
+| **Data source** | Lookup table arrays, calibration vectors | From Workspace blocks or InitFcn arrays |
+| **Architecture reference** | Main simulation script calling subsystem functions | Informs hierarchy and signal flow |
+
+**Extraction rules for code:**
+
+1. **Read all code pages** during the vision pass. Code is as important as equations — it carries computable ground truth.
+2. **Identify the language** from syntax (`;` endings + `%` comments = MATLAB, `//` or `{}` = C/C++, `def`/`:` = Python, etc.)
+3. **Identify the role** from context: Does it compute parameters? Implement a control law? Define data?
+4. **Record in artifact inventory** with language, pages, role, and name (if given, e.g., "HYDROGEN.M").
+5. **For parameter-computing code:** Extract the final computed values — these are the authoritative parameter source. They override values inferred from prose or partially-visible tables.
+
+**Understanding code in context of the build goal (CRITICAL):**
+
+Don't extract code mechanically — **read it with the model in mind.** The purpose of reading code is to answer: "What does this code tell me that helps build the Simulink model?"
+
+1. **Map code variables → equation symbols.** Code uses programmer names, equations use math notation. Build the mapping explicitly:
+   ```
+   Code variable    Equation symbol    Role in model
+   Yvtot            Y_v                b11 in state matrix A
+   Kgpri            K_g'               rudder gain (controller)
+   mpri             m'                 nondim mass (a11 denominator)
+   ```
+   Record this mapping — it prevents wrong-parameter-in-wrong-place bugs.
+
+2. **Understand execution order.** If script A calls script B, B must run first. If a variable is computed from 20 lines of geometry (integration, interpolation), you can't just grab the formula — you need the result.
+
+3. **Identify which outputs feed the model.** A 10-page script may compute 80 intermediate variables. The ones that matter are those that appear in the equations chapter. Cross-reference: look for the variable names from Chapter 2's equations (a11, b1, Kg, etc.) in the code's final output section.
+
+4. **Resolve naming differences.** The code's namespace ≠ the equation namespace ≠ the Simulink block namespace. Make one authoritative mapping. Example:
+   - Paper equation: `\dot{v}' = a_{11}v' + a_{12}r' + b_1\delta`
+   - HYDROGEN.M: `a11 = mpri - Yvdot; ... Apri = inv(A)*B;`
+   - InitFcn: `a11 = <value from code>`
+   
+5. **Connect dependent scripts.** If CSGEN.M computes `k1, k2, mz` and HYDROGEN.M uses these, note the dependency chain. Run in order, or extract outputs of each stage.
+
+**Parameter priority (highest to lowest):**
+1. Code output (run the code or read computed values from listing)
+2. Explicit table in the paper
+3. Stated in prose/captions
+4. Inferred by LLM from context
+
+**Handling code that computes parameters:**
+
+- **MATLAB code:** Attempt to reconstruct the `.m` file from OCR/vision. Run it in MATLAB. If it executes successfully, use the workspace variables as ground-truth parameters. If it fails (missing dependencies, OCR errors), read the final assignment lines to extract values manually. In both cases, build the variable→equation mapping above.
+- **Other languages (C, Fortran, Python):** LLM reads and interprets the code. Extract parameter values from assignment statements. If the code does non-trivial computation (integration, iteration), translate the logic to MATLAB and run it.
+- **Pseudocode:** Interpret intent, note in spec as `parameter_confidence: "inferred_from_pseudocode"`.
+
+**Handling code that implements algorithms:**
+
+- Record the algorithm logic for Phase 8 (programmatic blocks).
+- Control laws in code → MATLAB Function blocks. Map code input/output names to model signal names.
+- Signal processing / transforms in code → standard Simulink blocks or MATLAB Function blocks.
 
 ### 1c: Build the Model Map
 Process the source using this hierarchy: Source -> Chapter -> Section -> Model Fragment.
@@ -158,12 +274,13 @@ Create a deterministic `model_id` from the document title or system name:
    Call 2: pdftotext + pdftoppm (targeted)    }
    Call 3: mkdir + cp                          } <- parallel with Call 2
    Call 4: Read paper.txt (bulk text)
-   --- LLM identifies equation pages from text ---
+   --- LLM identifies equation/figure/code pages from text (artifact inventory) ---
    Call 5: Read page-23.png }
-   Call 6: Read page-24.png } <- parallel (equation/figure pages only)
-   Call 7: Read page-31.png }
-   --- LLM thinks: extract everything ---
+   Call 6: Read page-24.png } <- parallel (equations, figures, code pages)
+   Call 7: Read page-45.png }
+   --- LLM extracts equations + parameters from code + validation targets ---
    Call 8: MATLAB writeSpecJSON  <- one call writes the spec
+   Call 9: (if code artifact) MATLAB run extracted .m file <- get parameter values
    ```
 8. **Tier 2 fallback sequence (no pdftotext):**
    ```
@@ -332,6 +449,46 @@ For each model-bearing section, extract in your working memory:
 
 **Validation targets** -- figures to reproduce (**read approximate values from plots**), tables to match, textual claims.
 
+**Per-subsystem validation data (MANDATORY extraction for document-mode)** -- For each physical subsystem, look for intermediate validation results the paper provides:
+
+- Eigenvalues or poles stated for a subsystem (e.g., "The steering eigenvalues are λ₁ = −0.106, λ₂ = −1.769")
+- Equilibrium/steady-state values (e.g., "At cruise, V = 23.646 ft/s, N = 1.503 rps")
+- Step response characteristics (settling time, overshoot, time constant)
+- Intermediate subsystem plots (e.g., open-loop Bode, step response of a plant block)
+- Any numerical result the paper gives for a subsystem IN ISOLATION (not just final closed-loop)
+
+Record these as `subsystem_tests` in the spec:
+
+```json
+"subsystem_tests": [
+  {
+    "subsystem": "PropulsionDynamics",
+    "description": "Cruise equilibrium (Table 2)",
+    "inputs": {"Qt_cmd": 219597},
+    "duration": 300,
+    "checks": [
+      {"signal": "V", "type": "steady_state", "expected": 23.646, "tolerance": 0.01, "source": "Table 2"},
+      {"signal": "N", "type": "steady_state", "expected": 1.503, "tolerance": 0.01, "source": "Table 2"}
+    ]
+  },
+  {
+    "subsystem": "SteeringDynamics",
+    "description": "Open-loop eigenvalues (Eq 20)",
+    "inputs": {"delta": 0.0873},
+    "duration": 50,
+    "checks": [
+      {"signal": "rpri", "type": "settling_time", "expected": 6.0, "tolerance": 0.25, "source": "1/|λ_fast| from Eq 20"}
+    ]
+  }
+]
+```
+
+**Rules for `subsystem_tests`:**
+1. Only extract tests the paper explicitly provides data for. Do NOT invent analytical targets.
+2. If the paper provides no intermediate subsystem data, set `"subsystem_tests": []`.
+3. Check types: `steady_state`, `settling_time`, `peak`, `frequency`, `final_value`, `eigenvalues`.
+4. Tolerance is fractional (0.01 = ±1%). Use ±1% for stated values, ±25% for approximate (read from plots).
+
 **Validation figures (MANDATORY for document-mode builds)** -- Each result figure in the paper is a reproduction target. For every figure in the paper's results section, record:
 
 ```json
@@ -372,7 +529,126 @@ For each figure entry:
 
 **Simulation timing rule:** The `t_range` values from `validation_figures` determine `StopTime` and disturbance timing — NOT a generic default. If the paper shows results from 0 to 4s with load at t≈0, that's what Phase 10 uses. If it shows 0 to 10s with load at t=5s, use that instead.
 
+**Primary scenario (MANDATORY for document-mode)** -- Every paper demonstrates its model with a primary scenario (the main simulation result). This is NOT optional to implement. Record:
+
+```json
+"primary_scenario": {
+  "name": "UNREP approach",
+  "description": "Receive ship approaches supply ship from 3000 ft astern to alongside at 130 ft lateral",
+  "paper_figures": ["Fig 15", "Fig 16", "Fig 17"],
+  "requires": ["command_generation", "speed_control", "heading_control"],
+  "feedback_signals": ["Xo", "Yo"],
+  "stop_time": 600,
+  "initial_conditions": {"Xo": -3000, "Yo": 0, "psi": 0}
+}
+```
+
+Fields:
+- `name`: short descriptive name of the scenario
+- `description`: one sentence explaining what happens
+- `paper_figures`: which figures show the scenario results
+- `requires`: what capabilities the model needs (used by Phase 8 to know what to build)
+- `feedback_signals`: signals that must be accessible as subsystem outports for the scenario to work (used by Phase 11 `verifyOutportCompleteness`)
+- `stop_time`: simulation duration for this scenario
+- `initial_conditions`: IC overrides specific to this scenario (merged with base ICs)
+
+**Rules for `primary_scenario`:**
+1. Every document-mode build MUST have one. If the paper has no simulation results, set to `null` and note in ambiguities.
+2. The scenario drives Phase 8 (must build command generation if `requires` includes it) and Phase 10 (must run this scenario as one of the 3+ tests).
+3. `feedback_signals` drives Phase 11 outport completeness — these signals MUST be exposed at subsystem boundaries.
+4. For derivation mode: set `primary_scenario` based on what would meaningfully demonstrate the system (step response, free decay, etc.).
+
+**Scenario signals (derived from primary_scenario):** Add to spec:
+```json
+"scenario_signals": ["Xo", "Yo", "V", "psi"]
+```
+This is the union of `primary_scenario.feedback_signals` + key state variables needed for validation plots. Phase 11 uses this to verify outport completeness.
+
+**Reference data for figure overlays (RECOMMENDED for document-mode):** When paper figures contain time-series data that can be digitized (read approximate values from axes), extract key data points for overlay plotting in Phase 10. Store in spec:
+
+```json
+"reference_data": [
+  {
+    "paper_fig": "Fig 16",
+    "signals": [
+      {
+        "name": "Yo",
+        "time": [0, 100, 200, 300, 400, 500, 600],
+        "data": [0, 50, 100, 125, 130, 130, 130],
+        "unit": "ft"
+      }
+    ]
+  },
+  {
+    "paper_fig": "Fig 15",
+    "signals": [
+      {
+        "name": "psi",
+        "time": [0, 50, 100, 200, 400, 600],
+        "data": [0, 4, 7, 5, 1, 0],
+        "unit": "deg"
+      }
+    ]
+  }
+]
+```
+
+**Rules for `reference_data`:**
+1. Only extract when you can read approximate values from the paper's plots (not from prose or tables — those go in `validation` targets).
+2. 5-10 points per signal is sufficient for overlay comparison. Focus on key features: initial slope, peak, settling, final value.
+3. Values are approximate (read from pixel position on axis) — that's expected and acceptable.
+4. Phase 10 uses these with `plotWithReference.m` to generate simulation-vs-paper overlay figures.
+5. If the paper only shows results in text/tables (no plottable figures), omit `reference_data`.
+
 **Do not silently invent missing values.** Record ambiguities.
+
+**Ambiguities and decisions log (MANDATORY):** Record every non-obvious decision in `spec.ambiguities` as a cell array of strings. Each entry should be a one-line statement of what was decided and why. These flow directly into the report's "Ambiguities and Decisions" section.
+
+Examples:
+```json
+"ambiguities": [
+  "Used HYDROGEN.M value I=190000 instead of text Eq 13 value I=200000 (code is authoritative)",
+  "Y-positive starboard from Figure 1 coordinate convention",
+  "Eq 6a OCR garbled: used code expression Yvh = -pi*(T/L)*Cdo (multiplication not subtraction)"
+]
+```
+
+Continue appending to `spec.ambiguities` in all subsequent phases whenever a non-obvious choice is made (Phase 4: nondimensionalization decisions, Phase 7: time-scaling choices, Phase 8: controller simplifications).
+
+**Artifacts** -- Record the artifact inventory from Phase 1b in the spec:
+
+```json
+"artifacts": [
+  {
+    "type": "code",
+    "language": "matlab",
+    "pages": [45, 54],
+    "role": "parameter_computation",
+    "name": "HYDROGEN.M",
+    "description": "Computes hydrodynamic derivatives, A/B/C matrices, wind coefficients, engine constants"
+  },
+  {
+    "type": "code",
+    "language": "matlab",
+    "pages": [55, 58],
+    "role": "preprocessing",
+    "name": "CSGEN.M",
+    "description": "Strip-theory hull section coefficients (k1, k2, kprime, Cs)"
+  },
+  {
+    "type": "result_plot",
+    "pages": [35],
+    "figure_id": "Fig 14",
+    "signals": ["psi", "Yo"],
+    "steady_state": {"Yo": 130}
+  }
+]
+```
+
+Artifact types: `"code"`, `"table"`, `"block_diagram"`, `"result_plot"`, `"algorithm"`, `"data_array"`.
+Code roles: `"parameter_computation"`, `"control_law"`, `"preprocessing"`, `"simulation_script"`, `"data_source"`.
+
+**For parameter-computing code artifacts:** After recording the artifact, extract and run (or read) the code to obtain parameter values. Record `"parameter_source": "code_appendix"` in the spec. These values take precedence over all other sources.
 
 ### Deterministic equation form selection
 
@@ -538,6 +814,12 @@ Phase Gate -- Ready for Phase 5?
 - [ ] spec JSON exists (status: extracted)
 - [ ] validateExtraction(spec) returns isClean == true
 - [ ] All equations, parameters, ICs, and validation targets captured in spec
+- [ ] Artifact inventory complete (code, tables, plots, diagrams all identified)
+- [ ] Code artifacts processed: parameter values extracted (run or read)
+- [ ] Parameters sourced from code take precedence over inferred values
 - [ ] Physical subsystem decomposition identified (full pipeline) or pipeline: simple decided
+- [ ] subsystem_tests populated (or explicitly [] if paper provides no intermediate data)
+- [ ] primary_scenario populated (or null if paper has no simulation results)
+- [ ] scenario_signals populated (union of feedback_signals + key states for plots)
 - [ ] For CPS: modes, transitions, and cps_inputs populated in spec
 ```

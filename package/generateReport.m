@@ -396,6 +396,19 @@ if isfield(rpt, 'model_figure') && ~isempty(rpt.model_figure) && isfile(rpt.mode
     h{end+1} = sprintf('<p><b>Figure 1:</b> Top-level model</p><img src="data:image/png;base64,%s">', b64);
 end
 
+% 1b. Interconnections (optional — rendered when rpt.interconnections exists)
+if isfield(rpt, 'interconnections') && ~isempty(rpt.interconnections)
+    h{end+1} = '<h3>Signal Flow</h3>';
+    h{end+1} = '<table><tr><th>Source</th><th>Signal</th><th>Destination</th><th>Notes</th></tr>';
+    for i = 1:numel(rpt.interconnections)
+        ic = rpt.interconnections(i);
+        h{end+1} = sprintf('<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>', ...
+            safeField(ic, 'source'), safeField(ic, 'signal'), ...
+            safeField(ic, 'destination'), safeField(ic, 'notes')); %#ok<AGROW>
+    end
+    h{end+1} = '</table>';
+end
+
 % 3. Governing Equations
 h{end+1} = '<h2>2. Governing Equations</h2>';
 if isfield(rpt, 'schematic') && ~isempty(rpt.schematic) && isfile(rpt.schematic)
@@ -469,6 +482,23 @@ end
 
 % 5. Validation Results
 h{end+1} = '<h2>5. Validation Results</h2>';
+
+% 5a. Subsystem validation (Phase 7b results — if available)
+if isfield(rpt, 'subsystem_validation') && ~isempty(rpt.subsystem_validation)
+    h{end+1} = '<h3>5.1 Per-Subsystem Validation (Open-Loop)</h3>';
+    h{end+1} = '<table><tr><th>Subsystem</th><th>Test</th><th>Signal</th><th>Expected</th><th>Actual</th><th>Status</th></tr>';
+    sv = rpt.subsystem_validation;
+    for i = 1:numel(sv)
+        statusClass = lower(sv(i).status);
+        h{end+1} = sprintf('<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td class="%s">%s</td></tr>', ...
+            safeField(sv(i), 'subsystem'), safeField(sv(i), 'test'), ...
+            safeField(sv(i), 'signal'), safeField(sv(i), 'expected'), ...
+            safeField(sv(i), 'actual'), statusClass, upper(sv(i).status)); %#ok<AGROW>
+    end
+    h{end+1} = '</table>';
+    h{end+1} = '<h3>5.2 System Validation (Closed-Loop)</h3>';
+end
+
 if isfield(rpt, 'tests') && ~isempty(rpt.tests)
     h{end+1} = '<table><tr><th>Check</th><th>Expected</th><th>Simulated</th><th>Unit</th><th>Error</th><th>Status</th><th>Notes</th></tr>';
     for i = 1:numel(rpt.tests)
@@ -516,9 +546,28 @@ if hasOverall
     end
 end
 
-% 8. Files
+% 8. Ambiguities and Decisions (optional — renders when rpt.ambiguities exists)
+if isfield(rpt, 'ambiguities') && ~isempty(rpt.ambiguities)
+    h{end+1} = '<h2>8. Ambiguities and Decisions</h2>';
+    h{end+1} = '<ol>';
+    ambs = rpt.ambiguities;
+    if ischar(ambs), ambs = {ambs}; end
+    if iscell(ambs)
+        for i = 1:numel(ambs)
+            h{end+1} = sprintf('<li>%s</li>', ambs{i}); %#ok<AGROW>
+        end
+    elseif isstruct(ambs)
+        for i = 1:numel(ambs)
+            h{end+1} = sprintf('<li><b>%s:</b> %s</li>', ...
+                safeField(ambs(i), 'phase'), safeField(ambs(i), 'decision')); %#ok<AGROW>
+        end
+    end
+    h{end+1} = '</ol>';
+end
+
+% 9. Files
 if isfield(rpt, 'files') && ~isempty(rpt.files)
-    h{end+1} = '<h2>8. Files</h2>';
+    h{end+1} = '<h2>9. Files</h2>';
     h{end+1} = '<table><tr><th>File</th><th>Description</th></tr>';
     for i = 1:numel(rpt.files)
         [fname, fdesc] = splitFileEntry(rpt.files{i});
@@ -1033,6 +1082,9 @@ function s = unitLatexToHtml(unit)
     % Normalize double backslash to single for consistent processing
     s = strrep(s, '\\', '\');
 
+    % Degree symbol: ^\circ -> ° (must come before generic ^ handling)
+    s = strrep(s, '^\circ', '&#176;');
+
     % Greek/special symbols
     s = strrep(s, '\Omega', '&#937;');
     s = strrep(s, '\omega', '&#969;');
@@ -1040,19 +1092,17 @@ function s = unitLatexToHtml(unit)
     s = strrep(s, '\sigma', '&#963;');
     s = strrep(s, '\circ', '&#176;');
 
-    % Remove \text{...} wrappers, keep contents
+    % Superscripts/subscripts BEFORE \text strip (inner braces confuse [^}]*)
+    s = regexprep(s, '\^\{(\d+)\}', '<sup>$1</sup>');
+    s = regexprep(s, '\^(\d)', '<sup>$1</sup>');
+    s = regexprep(s, '_\{([^}]*)\}', '<sub>$1</sub>');
+
+    % Remove \text{...} wrappers, keep contents (no inner braces left)
     s = regexprep(s, '\\text\{([^}]*)\}', '$1');
 
     % \cdot{} or \cdot -> middot
     s = strrep(s, '\cdot{}', '&middot;');
     s = strrep(s, '\cdot', '&middot;');
-
-    % Superscripts: ^{2} -> <sup>2</sup>
-    s = regexprep(s, '\^\{(\d+)\}', '<sup>$1</sup>');
-    s = regexprep(s, '\^(\d)', '<sup>$1</sup>');
-
-    % Subscripts: _{x} -> <sub>x</sub>
-    s = regexprep(s, '_\{([^}]*)\}', '<sub>$1</sub>');
 
     % Clean up any remaining backslashes
     s = regexprep(s, '\\[a-zA-Z]+', '');

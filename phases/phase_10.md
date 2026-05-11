@@ -10,8 +10,11 @@
 
 | Function | Call | Key input formats |
 |----------|------|-------------------|
-| `evaluateTests` | `results = evaluateTests(tests)` | `tests`: struct array with `.name`, `.expected` (numeric), `.simulated` (numeric), `.unit`, `.source` |
+| `evaluateTests` | `results = evaluateTests(tests, 'Setpoints', sp)` | `tests`: struct array with `.name`, `.expected` (numeric), `.simulated` (numeric), `.unit`, `.source`; `sp`: struct of setpoint values for anti-circular detection |
 | `autoPlotValidation` | `figFiles = autoPlotValidation(mdl, simOut, spec, figDir)` | `simOut`: from `sim()`; `spec` needs `.physical_subsystems` (struct array with `.name`, `.outports`); `figDir`: output path |
+| `plotWithReference` | `figFile = plotWithReference(simData, refData, opts)` | `simData`: struct with `.time`, `.signals{}`; `refData`: same struct (from spec.reference_data); `opts`: `.title`, `.paper_fig`, `.layout`, `.figDir`, `.filename` |
+| `verifyLinearization` | `results = verifyLinearization(A, paperEigs, opts)` | `A`: NxN matrix or struct with `.mdl`; `paperEigs`: vector of expected eigenvalues; `opts.tol_percent`, `.verbose` |
+| `sensitivityAnalysis` | `results = sensitivityAnalysis(mdl, params, metric, opts)` | `params`: struct of param name→value; `metric`: function handle or struct with `.signal`, `.type`, `.target`; `opts.delta` (default 0.10) |
 
 ---
 
@@ -71,19 +74,69 @@ end
 
 ---
 
+### No circular validation (MANDATORY)
+
+**Expected values must come from physics or paper figures — NEVER from targets embedded in your own controller.**
+
+If the controller drives a signal to a setpoint (e.g., `Yo_desired = 130`), testing that the signal reaches that setpoint proves NOTHING about the model physics. You are testing the controller tuning, not the plant.
+
+**Valid expected values:**
+- Paper states "lateral separation reaches 130 ft by t=100-150s" (from Fig 16) → test timing and shape
+- Equilibrium from physics: `V_cruise = sqrt(K1/K2) * N_eq` → test steady-state speed
+- Open-loop eigenvalue: "system settles with time constant 6s" → test step response shape
+
+**Invalid expected values:**
+- Controller setpoint: `Yo_desired = 130` → "Yo converges to 130" (circular — of course it does)
+- Values you tuned to achieve: Kr=5 chosen to make system stable → "system is stable" (self-fulfilling)
+
+**What to test instead of setpoint convergence:**
+- **Transient shape:** Does it match the paper's figure? (timing, overshoot, oscillation count)
+- **Cross-coupling:** While Y→130, what happens to heading? Speed? (paper shows <8° excursion)
+- **Timing:** Paper says convergence by t=150s. If yours takes 400s, controller is wrong even if final value matches.
+- **Open-loop subsystem behavior:** Straight-line, rudder step, step response — these can't be faked by tuning.
+
+### Include open-loop tests (Phase 7b results)
+
+**If Phase 7b subsystem validation was performed**, include those results in the Phase 10 report. They provide independent proof that the plant dynamics are correct, separate from the closed-loop behavior. This is particularly valuable for complex systems where closed-loop results alone could mask compensating errors.
+
+---
+
 Design **at least 3 test scenarios** exercising different operating regimes. A single scenario is NEVER sufficient. For each test, define:
 1. Name
 2. Setup (parameter/input changes)
-3. Expected result with source (**from spec.validation, not invented**)
+3. Expected result with source (**from spec.validation or paper, not invented**)
 4. Tolerance (+/-5% PASS, +/-25% CLOSE)
 5. Duration (**from spec.simulation.stop_time**)
 
-**MINIMUM 3 tests is a HARD RULE.** Even simple models need: (a) a baseline/no-load test, (b) a nominal operating point test, (c) a stressed/overload test.
+**MINIMUM 3 tests is a HARD RULE.** Even simple models need: (a) a baseline/no-load test, (b) a nominal operating point test, (c) a stressed/overload test. At least ONE test must be open-loop (no controller in the loop) to independently validate plant physics.
 
-Common patterns:
+### PRIMARY SCENARIO TEST (MANDATORY)
+
+**If `spec.primary_scenario` exists, one of the 3+ tests MUST run that scenario.** This is the paper's main demonstration — the whole point of the model. It cannot be skipped or replaced with a simpler test.
+
+Checklist:
+- [ ] `primary_scenario` read from spec
+- [ ] Test uses `primary_scenario.stop_time` and `primary_scenario.initial_conditions`
+- [ ] Test produces plots comparable to `primary_scenario.paper_figures`
+- [ ] Test includes a comparison table (paper vs simulation) with honest PASS/CLOSE/FAIL scoring
+- [ ] Timing/shape discrepancies documented with root cause (e.g., "simplified PD vs paper's lookup tables")
+
+### ANTI-CIRCULAR VALIDATION (MANDATORY)
+
+**Use the `'Setpoints'` argument to `evaluateTests`:**
+```matlab
+setpoints.V_cmd = V_cmd_value;
+setpoints.psi_cmd = psi_cmd_value;
+% ... all controller setpoints
+results = evaluateTests(tests, 'Setpoints', setpoints);
+```
+
+If any test is flagged as circular, it does NOT count toward the minimum 3 tests. You must add a non-circular replacement.
+
+### Common test patterns:
 - **Motor** -> locked rotor (stall current) / no-load startup (sync speed) / load step (speed drop, torque match)
 - **Vehicle** -> cruise / step steer / braking
-- **Ship** -> steady ahead / turning circle / zig-zag
+- **Ship** -> steady ahead / turning circle / zig-zag (+ paper's primary scenario)
 - **Spring-damper** -> free decay / forced / step
 - **CPS** -> mode transitions, energy dissipation, terminal behavior, no chatter
 
@@ -113,11 +166,26 @@ end
 
 ## 10c: Extract and plot results
 
+**Figure directory convention (CRITICAL):** `figDir` MUST be `fullfile(outputDir, 'figures')` — NOT `docs/figures` or any other subdirectory. The `fillReport` helper generates `<img src="figures/...">` relative to `outputDir/report.html`, so figures must be at that exact path.
+
+```matlab
+figDir = fullfile(outputDir, 'figures');
+if ~exist(figDir, 'dir'), mkdir(figDir); end
+```
+
 **Two categories of figures are generated, in this priority order:**
 
 ### Category 1: Paper figure reproductions (from `spec.validation_figures`)
 
-**These are the primary validation deliverable.** Each entry in `spec.validation_figures` defines one figure to generate that matches a specific paper figure. The spec drives everything: signals, layout, axis ranges, units, and time range.
+**These are the primary validation deliverable — hand-craft each one for presentation quality.** Category 1 plots are NOT checkboxes. They are the first thing a reader sees in the report and must be immediately readable without explanation. Spend time on each figure: match the paper's layout, add context markers, ensure axis labels and legend are clear.
+
+Each entry in `spec.validation_figures` defines one figure to generate that matches a specific paper figure. The spec drives everything: signals, layout, axis ranges, units, and time range.
+
+**Presentation rules for Category 1 (MANDATORY):**
+- **Trajectory plots (position vs position):** Mark start point (green triangle) and target point (red asterisk with coordinates in legend). Interpolate paper data with `pchip` to show it as a smooth line — two smooth curves are directly comparable. Zoom axis limits to the relevant region (hide oscillation artifacts beyond the maneuver).
+- **Time-series comparisons (signal vs time):** Simulation as solid line, paper reference as smooth interpolated line (different color). Both are continuous — use lines, not dots.
+- **Sparse paper data as dots:** Only use markers (no line) when the paper data represents discrete measurements (e.g., experimental samples at specific operating points), NOT when it represents a continuous trajectory digitized at sparse intervals.
+- **All plots:** Full axis labels with units, legend with ≤4 entries, grid on, title citing paper figure.
 
 ```matlab
 % Read validation_figures from spec
@@ -138,7 +206,12 @@ For each `validation_figures` entry:
 5. Title = `.title` + " (cf. " + `.paper_fig` + ")"
 6. Save as `fig_paper_<fig_number>.png`
 
-**Plot units and axes must match the paper's figures exactly.** If the paper plots mechanical speed in rad/s, use mechanical speed in rad/s. If the model uses electrical speed internally, apply the conversion noted in `spec.validation_figures[i].notes`. The report reader should be able to hold your figure next to the paper's figure and see agreement.
+**Plot units, axes, and orientation must match the paper's figures exactly.** This means:
+- If the paper plots Y_lateral on the X-axis and X_longitudinal on the Y-axis (common in trajectory plots), do the same — do NOT swap axes to "look nicer"
+- If the paper plots speed in rad/s, use rad/s (not rpm)
+- If the paper's Y-axis runs from -3500 to 500, use that range
+- The report reader must be able to hold your figure next to the paper's figure and see direct visual correspondence with no mental rotation or axis swapping required
+- **READ THE PAPER'S FIGURE** (convert page to PNG if needed) before plotting — never assume axis assignments from the figure title alone
 
 ### Category 2: Comprehensive signal coverage (from `autoPlotValidation`)
 
@@ -252,7 +325,120 @@ Save as `chapter_##/validation_report.md`:
 - Mismatch summary with root causes
 - Audit trail of fixes
 
-## 10j: Save results and scripts
+## 10j: Paper Figure Overlay Plots (if spec.reference_data exists)
+
+**If `spec.reference_data` is populated,** generate overlay plots showing simulation vs. paper data using `plotWithReference`. This is the strongest visual validation — the reader sees simulation and paper data on the same axes.
+
+```matlab
+if isfield(spec, 'reference_data') && ~isempty(spec.reference_data)
+    for i = 1:numel(spec.reference_data)
+        rd = spec.reference_data(i);
+        
+        % Build simData struct from logsout
+        simData.time = simOut.logsout.get(rd.signals(1).name).Values.Time;
+        for s = 1:numel(rd.signals)
+            sig = simOut.logsout.get(rd.signals(s).name);
+            simData.signals{s} = struct('name', rd.signals(s).name, ...
+                'data', sig.Values.Data, 'unit', rd.signals(s).unit);
+        end
+        
+        % Build refData struct from spec
+        refData.time = rd.signals(1).time;
+        for s = 1:numel(rd.signals)
+            refData.signals{s} = struct('name', rd.signals(s).name, ...
+                'data', rd.signals(s).data);
+        end
+        
+        % Plot options
+        opts.title = sprintf('%s (cf. %s)', rd.signals(1).name, rd.paper_fig);
+        opts.paper_fig = rd.paper_fig;
+        opts.layout = 'stacked';
+        opts.figDir = figDir;
+        opts.filename = sprintf('fig_overlay_%s.png', lower(strrep(rd.paper_fig,' ','_')));
+        
+        plotWithReference(simData, refData, opts);
+    end
+end
+```
+
+**Rules:**
+1. Signal names in `reference_data` must match logsout signal names (or use aliases).
+2. If a signal is not found in logsout, skip that overlay (don't error).
+3. Overlay figures appear in the report BEFORE signal-coverage plots (Category 1 priority).
+
+---
+
+## 10k: Eigenvalue Verification (OPTIONAL — only when diagnosing issues)
+
+**Skip this step if all validation tests PASS and model behavior matches paper figures.** Only run when: (a) validation shows CLOSE/FAIL and you need to isolate whether plant dynamics are correct, or (b) the paper explicitly states eigenvalues and you suspect an implementation error.
+
+```matlab
+% Example: paper states steering eigenvalues
+if isfield(spec, 'subsystem_tests')
+    for i = 1:numel(spec.subsystem_tests)
+        st = spec.subsystem_tests(i);
+        if any(strcmp({st.checks.type}, 'eigenvalues'))
+            % Build or extract A matrix for this subsystem
+            % (from linearization or from spec.A_matrices)
+            eigCheck = st.checks(strcmp({st.checks.type}, 'eigenvalues'));
+            paperEigs = eigCheck.expected;
+            eigResults = verifyLinearization(A_subsystem, paperEigs, ...
+                struct('verbose', true, 'names', {{st.subsystem}}));
+        end
+    end
+end
+```
+
+**When to use:**
+- Paper explicitly states eigenvalues → always verify
+- Paper gives time constants τ → convert: λ = -1/τ, then verify
+- Paper gives natural frequencies ωn, damping ζ → convert: λ = -ζωn ± ωn√(ζ²-1), verify
+- Paper gives poles in Laplace domain → use directly
+
+**Results feed the report** as `rpt.subsystem_validation` entries (type = eigenvalue).
+
+---
+
+## 10l: Sensitivity Analysis (OPTIONAL — only when diagnosing CLOSE/FAIL)
+
+**Skip this step if all validation tests PASS.** Only run when validation shows CLOSE or FAIL results and you need to identify which parameter is the likely culprit. This step re-simulates N×2 times and is expensive.
+
+```matlab
+% Select metric: e.g., final value of key state
+metric_fn = @(simOut) simOut.logsout.get('Yo').Values.Data(end);
+
+% Or struct-based:
+metric.signal = 'V';
+metric.type = 'final';
+
+% Select parameters to perturb (from spec.parameters, subset of most uncertain)
+params = struct('K_psi', K_psi, 'T1', T1, 'a11', a11);
+
+% Run
+sensResults = sensitivityAnalysis(mdl, params, metric_fn, ...
+    struct('delta', 0.10, 'verbose', true, 'plot', true, ...
+    'figDir', figDir, 'filename', 'sensitivity_tornado.png'));
+```
+
+**When to run:**
+- After validation shows CLOSE or marginal PASS results (identify likely culprit)
+- When paper provides approximate parameters (reading from plots) — verify sensitivity to those
+- When multiple parameter sources disagree — which matters more?
+
+**Results feed the report** as `rpt.sensitivity` and `rpt.sensitivity_meta` fields.
+
+---
+
+## 10m: Save results and scripts
 
 Save simulation results, standalone simulation script, and validation script.
+
+**Standalone validation script (MANDATORY):**
+```matlab
+% Generate run_validation.m that reproduces all tests without Claude
+scriptFile = writeValidationScript(outputDir, mdl, testConfigs, spec);
+```
+
+The `testConfigs` struct array must have fields `.name`, `.stop_time`, `.setup_code`, `.extract_code`, `.plot_code`, `.checks` for each test. Build this during Phase 10b/10c as you run each test.
+
 Update spec status to `validated` (or `needs_review` if any FAIL remains).

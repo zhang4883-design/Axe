@@ -11,7 +11,13 @@ function writeSpecJSON(outputDir, spec)
 %       model_type, states, inputs, outputs, parameters,
 %       equations_raw_latex, equations_normalized_latex, equations_builder,
 %       components, physical_subsystems, simulation_setup,
-%       validation_targets, ambiguities, status
+%       validation_targets, validation_figures, artifacts,
+%       parameter_source, ambiguities, status
+%
+%   Optional fields:
+%       artifacts - struct array with .type, .language, .pages, .role,
+%                   .name, .description (from Phase 1b artifact inventory)
+%       parameter_source - char: 'code_appendix'|'table'|'prose'|'inferred'
 %
 %   The function:
 %     1. Creates outputDir and chapter subdirectory

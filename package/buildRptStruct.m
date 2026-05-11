@@ -185,7 +185,28 @@ if isfield(rpt, 'photo') && isstruct(rpt.photo) && isfield(rpt.photo, 'path') ..
 end
 
 % =========================================================================
-% 11. Files (auto-populated from figDir parent = outputDir)
+% 11. Interconnections (auto-populated from model if loaded)
+% =========================================================================
+rpt.interconnections = buildInterconnections(mdl, spec);
+
+% =========================================================================
+% 12. Ambiguities and Decisions (from spec.ambiguities)
+% =========================================================================
+if isfield(spec, 'ambiguities') && ~isempty(spec.ambiguities)
+    rpt.ambiguities = spec.ambiguities;
+else
+    rpt.ambiguities = {};
+end
+
+% =========================================================================
+% 13. Subsystem validation results (from spec.subsystem_validation_results)
+% =========================================================================
+if isfield(spec, 'subsystem_validation_results') && ~isempty(spec.subsystem_validation_results)
+    rpt.subsystem_validation = spec.subsystem_validation_results;
+end
+
+% =========================================================================
+% 14. Files (auto-populated from figDir parent = outputDir)
 % =========================================================================
 rpt.files = buildFilesList(mdl, figDir, spec);
 
@@ -1684,6 +1705,50 @@ function val = safeStructField(s, field, default)
 end
 
 % =========================================================================
+function ic = buildInterconnections(mdl, spec)
+%BUILDINTERCONNECTIONS Build signal flow table from spec.physical_subsystems.
+%   Derives interconnections from outport/inport name matching across subsystems.
+    ic = struct('source', {}, 'signal', {}, 'destination', {}, 'notes', {});
+    if ~isfield(spec, 'physical_subsystems') || isempty(spec.physical_subsystems)
+        return;
+    end
+    subs = spec.physical_subsystems;
+    if iscell(subs), subs = [subs{:}]; end
+    % Build a map of signal -> producing subsystem
+    producers = containers.Map();
+    for i = 1:numel(subs)
+        outs = subs(i).outports;
+        if iscell(outs)
+            for j = 1:numel(outs)
+                producers(char(outs{j})) = char(subs(i).name);
+            end
+        end
+    end
+    % For each subsystem's inports, find the producer
+    for i = 1:numel(subs)
+        ins = subs(i).inports;
+        if iscell(ins)
+            for j = 1:numel(ins)
+                sig = char(ins{j});
+                if producers.isKey(sig)
+                    k = numel(ic) + 1;
+                    ic(k).source = producers(sig);
+                    ic(k).signal = sig;
+                    ic(k).destination = char(subs(i).name);
+                    ic(k).notes = '';
+                else
+                    % External input (from controller or source block)
+                    k = numel(ic) + 1;
+                    ic(k).source = ['[input] ' sig];
+                    ic(k).signal = sig;
+                    ic(k).destination = char(subs(i).name);
+                    ic(k).notes = 'External';
+                end
+            end
+        end
+    end
+end
+
 function files = buildFilesList(mdl, figDir, spec)
 %BUILDFILESLIST Auto-populate the files list from the output directory.
 %   Scans for model .slx files, spec JSON, and report files.
