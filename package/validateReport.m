@@ -9,7 +9,8 @@ function [pass, issues] = validateReport(rpt)
 %   5. Model screenshot referenced
 %   6. Ambiguities section populated
 %   7. At least 1 test is NOT circular (not testing controller setpoints)
-%   8. At least 1 test has a figure
+%   8. Model files listed (rpt.files non-empty)
+%   9. At least 1 test has a figure
 %
 %   Returns:
 %     pass   — logical, true if all checks pass
@@ -104,7 +105,23 @@ if ~hasNonCircular
     issues{end+1} = 'No clearly non-circular test found (need open-loop or physics-based test)';
 end
 
-% --- Check 8: At least 1 test has a figure ---
+% --- Check 8: Model files listed ---
+if ~isfield(rpt, 'files') || isempty(rpt.files)
+    issues{end+1} = 'No files listed (rpt.files missing — Section 9 will be empty)';
+end
+
+% --- Check 9: At least 1 test has a figure ---
+% (Also warn if schematic exists in figDir but rpt.schematic is missing or
+%  points to the cartoon file instead of the technical diagram)
+
+% --- Check 10: Schematic not confused with overview_image ---
+if isfield(rpt, 'schematic') && isfield(rpt, 'overview_image')
+    if isstruct(rpt.schematic) && isstruct(rpt.overview_image)
+        if strcmp(rpt.schematic.file, rpt.overview_image.file)
+            issues{end+1} = 'schematic and overview_image point to the same file (one should be FBD, other cartoon)';
+        end
+    end
+end
 hasFigure = false;
 if isfield(rpt, 'tests')
     for i = 1:numel(rpt.tests)
