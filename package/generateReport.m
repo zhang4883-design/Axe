@@ -22,6 +22,8 @@ function generateReport(outputDir, rpt)
 %                        literal '\n' auto-converted to newlines)
 %     .parameters     — struct array: .name, .symbol, .value, .unit, .source
 %                        (.unit auto-formatted for LaTeX: * -> cdot, ^n -> superscript)
+%     .interconnections — struct array: .source, .signal, .destination, .notes
+%                        (optional — signal routing table between subsystems)
 %     .tests          — struct array: .name, .expected, .simulated, .unit,
 %                        .error_pct, .status, .notes (all optional except .name/.status)
 %     .figures        — struct array: .path (PNG), .caption, .label
@@ -716,6 +718,21 @@ if isfield(rpt, 'parameters') && ~isempty(rpt.parameters)
     t{end+1} = '\bottomrule\end{tabular}\end{table}';
 end
 
+% 3b. Interconnections (signal routing table)
+if isfield(rpt, 'interconnections') && ~isempty(rpt.interconnections)
+    t{end+1} = '\section{Interconnections}';
+    t{end+1} = '\begin{table}[h]\centering\caption{Signal Routing}';
+    t{end+1} = '\begin{tabularx}{\textwidth}{l l l X}\toprule';
+    t{end+1} = 'Source & Signal & Destination & Notes \\\midrule';
+    for i = 1:numel(rpt.interconnections)
+        ic = rpt.interconnections(i);
+        t{end+1} = sprintf('%s & %s & %s & %s \\\\', ...
+            escTex(safeField(ic, 'source')), escTex(safeField(ic, 'signal')), ...
+            escTex(safeField(ic, 'destination')), escTex(safeField(ic, 'notes')));
+    end
+    t{end+1} = '\bottomrule\end{tabularx}\end{table}';
+end
+
 % 4b. Comparison with Source (document-mode builds)
 if isfield(rpt, 'comparison') && ~isempty(rpt.comparison) && isstruct(rpt.comparison)
     t{end+1} = '\section{Comparison with Source}';
@@ -746,7 +763,7 @@ end
 t{end+1} = '\section{Validation Results}';
 if isfield(rpt, 'tests') && ~isempty(rpt.tests)
     t{end+1} = '\begin{table}[h]\centering\caption{Test Results}\small';
-    t{end+1} = '\begin{tabularx}{\textwidth}{l r r l r c X}\toprule';
+    t{end+1} = '\begin{tabularx}{\textwidth}{l X X l r c X}\toprule';
     t{end+1} = 'Check & Expected & Simulated & Unit & Error & Status & Notes \\\midrule';
     for i = 1:numel(rpt.tests)
         tt = rpt.tests(i);
@@ -754,8 +771,11 @@ if isfield(rpt, 'tests') && ~isempty(rpt.tests)
         statusStr = formatStatusTex(tt.status);
         notes = escTex(safeField(tt, 'notes'));
         unitTex = unitToTex(safeField(tt, 'unit'));
-        t{end+1} = sprintf('%s & %.4g & %.4g & %s & %s & %s & %s \\\\', ...
-            escTex(tt.name), tt.expected, tt.simulated, unitTex, ...
+        % expected/simulated can be numeric or string
+        expStr = escTex(formatValue(tt.expected));
+        simStr = escTex(formatValue(tt.simulated));
+        t{end+1} = sprintf('%s & %s & %s & %s & %s & %s & %s \\\\', ...
+            escTex(tt.name), expStr, simStr, unitTex, ...
             errStr, statusStr, notes);
     end
     t{end+1} = '\bottomrule\end{tabularx}\end{table}';
