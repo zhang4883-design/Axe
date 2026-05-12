@@ -39,6 +39,7 @@ function generateReport(outputDir, rpt)
 if ~isfield(rpt, 'author'), rpt.author = 'xToSimV2 Pipeline (Fu Zhang, MathWorks)'; end
 if ~isfield(rpt, 'date'), rpt.date = datestr(now, 'mmmm dd, yyyy  HH:MM'); end %#ok<TNOW1,DATST>
 if ~isfield(rpt, 'duration'), rpt.duration = ''; end
+if ~isfield(rpt, 'source'), rpt.source = 'First-principles derivation'; end
 
 % --- Normalize field aliases ---
 rpt = normalizeFields(rpt);
@@ -56,8 +57,20 @@ figSubDir = fullfile(outputDir, 'figures');
 if ~isfolder(figSubDir), mkdir(figSubDir); end
 % Copy any referenced figures into outputDir/figures/ so LaTeX can find them
 if isfield(rpt, 'figures') && ~isempty(rpt.figures)
-    for ii = 1:numel(rpt.figures)
-        srcPath = rpt.figures(ii).path;
+    figs = rpt.figures;
+    if iscell(figs)
+        figArr = [figs{:}];
+    else
+        figArr = figs;
+    end
+    for ii = 1:numel(figArr)
+        if isfield(figArr(ii), 'path') && ~isempty(figArr(ii).path)
+            srcPath = figArr(ii).path;
+        elseif isfield(figArr(ii), 'file') && ~isempty(figArr(ii).file)
+            srcPath = fullfile(outputDir, figArr(ii).file);
+        else
+            continue;
+        end
         if isfile(srcPath)
             [~, fn, fx] = fileparts(srcPath);
             dstPath = fullfile(figSubDir, [fn fx]);
@@ -178,7 +191,7 @@ end
 
 % parameters.symbol: un-double-escape LaTeX math symbols.
 %   LLM writes '\\mu' intending \mu; sprintf un-escapes it.
-if isfield(rpt, 'parameters') && ~isempty(rpt.parameters)
+if isfield(rpt, 'parameters') && ~isempty(rpt.parameters) && isfield(rpt.parameters, 'symbol')
     for i = 1:numel(rpt.parameters)
         sym = rpt.parameters(i).symbol;
         if contains(sym, '\\')
@@ -240,13 +253,23 @@ if isfield(rpt, 'equations_latex') && ~isempty(rpt.equations_latex)
 end
 
 % tests: ensure optional fields exist with defaults
+% Only add full-format defaults if tests already have 'status' field (full format).
+% Simple format uses 'result' field instead — don't clobber it with full-format defaults.
 if isfield(rpt, 'tests') && ~isempty(rpt.tests)
-    defaults = struct('notes', '', 'unit', '', 'error_pct', 0, ...
-                       'expected', 0, 'simulated', 0, 'source', '');
-    fnames = fieldnames(defaults);
-    for i = 1:numel(fnames)
-        if ~isfield(rpt.tests, fnames{i})
-            [rpt.tests.(fnames{i})] = deal(defaults.(fnames{i}));
+    if isfield(rpt.tests, 'status')
+        % Full format — add defaults for optional fields
+        defaults = struct('notes', '', 'unit', '', 'error_pct', 0, ...
+                           'expected', 0, 'simulated', 0, 'source', '');
+        fnames = fieldnames(defaults);
+        for i = 1:numel(fnames)
+            if ~isfield(rpt.tests, fnames{i})
+                [rpt.tests.(fnames{i})] = deal(defaults.(fnames{i}));
+            end
+        end
+    else
+        % Simple format — only ensure 'description' exists
+        if ~isfield(rpt.tests, 'description')
+            [rpt.tests.description] = deal('');
         end
     end
 end
@@ -399,8 +422,10 @@ if isfield(rpt, 'model_structure') && ~isempty(rpt.model_structure)
         % Show only LHS variable names (matching LaTeX table)
         if isfield(ms, 'equations_tex') && ~isempty(ms.equations_tex)
             eqCol = extractLhsForHtml(ms.equations_tex);
-        elseif isfield(ms, 'equations') && ~isempty(ms.equations)
+        elseif isfield(ms, 'equations') && ~isempty(ms.equations) && ischar(ms.equations)
             eqCol = extractLhsForHtml(ms.equations);
+        elseif isfield(ms, 'equations') && ~isempty(ms.equations) && isnumeric(ms.equations)
+            eqCol = sprintf('%d', ms.equations);
         else
             eqCol = '';
         end
@@ -519,27 +544,55 @@ if isfield(rpt, 'subsystem_validation') && ~isempty(rpt.subsystem_validation)
 end
 
 if isfield(rpt, 'tests') && ~isempty(rpt.tests)
-    h{end+1} = '<table><tr><th>Check</th><th>Expected</th><th>Simulated</th><th>Unit</th><th>Error</th><th>Status</th><th>Notes</th></tr>';
-    for i = 1:numel(rpt.tests)
-        t = rpt.tests(i);
-        errStr = formatErrorPct(t.error_pct);
-        statusClass = lower(t.status);
-        notes = safeField(t, 'notes');
-        unitStr = unitLatexToHtml(safeField(t, 'unit'));
-        h{end+1} = sprintf('<tr><td>%s</td><td>%.4g</td><td>%.4g</td><td>%s</td><td>%s</td><td class="%s">%s</td><td>%s</td></tr>', ...
-            t.name, t.expected, t.simulated, unitStr, errStr, statusClass, t.status, notes);
+    if isfield(rpt.tests, 'error_pct')
+        % Full format
+        h{end+1} = '<table><tr><th>Check</th><th>Expected</th><th>Simulated</th><th>Unit</th><th>Error</th><th>Status</th><th>Notes</th></tr>';
+        for i = 1:numel(rpt.tests)
+            tt = rpt.tests(i);
+            errStr = formatErrorPct(tt.error_pct);
+            statusClass = lower(tt.status);
+            notes = safeField(tt, 'notes');
+            unitStr = unitLatexToHtml(safeField(tt, 'unit'));
+            h{end+1} = sprintf('<tr><td>%s</td><td>%.4g</td><td>%.4g</td><td>%s</td><td>%s</td><td class="%s">%s</td><td>%s</td></tr>', ...
+                tt.name, tt.expected, tt.simulated, unitStr, errStr, statusClass, tt.status, notes);
+        end
+        h{end+1} = '</table>';
+    else
+        % Simple format (name, expected, simulated, description, result)
+        h{end+1} = '<table><tr><th>Test</th><th>Expected</th><th>Simulated</th><th>Description</th><th>Result</th></tr>';
+        for i = 1:numel(rpt.tests)
+            tt = rpt.tests(i);
+            resStr = safeField(tt, 'result');
+            statusClass = lower(resStr);
+            expStr = formatValue(safeField(tt, 'expected'));
+            simStr = formatValue(safeField(tt, 'simulated'));
+            descStr = safeField(tt, 'description');
+            h{end+1} = sprintf('<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td class="%s"><b>%s</b></td></tr>', ...
+                tt.name, expStr, simStr, descStr, statusClass, resStr);
+        end
+        h{end+1} = '</table>';
     end
-    h{end+1} = '</table>';
 end
 
 % 6. Simulation Results (figures)
 h{end+1} = '<h2>6. Simulation Results</h2>';
 if isfield(rpt, 'figures') && ~isempty(rpt.figures)
-    for i = 1:numel(rpt.figures)
-        fig = rpt.figures(i);
-        if isfile(fig.path)
-            b64 = encodeImage(fig.path);
-            h{end+1} = sprintf('<p><b>Figure %d:</b> %s</p>', i+1, fig.caption);
+    figs = rpt.figures;
+    if iscell(figs), figs = [figs{:}]; end
+    for i = 1:numel(figs)
+        fig = figs(i);
+        if isfield(fig, 'path') && ~isempty(fig.path)
+            figPath = fig.path;
+        elseif isfield(fig, 'file') && ~isempty(fig.file)
+            figPath = fig.file;
+        else
+            continue;
+        end
+        if isfile(figPath)
+            b64 = encodeImage(figPath);
+            cap = '';
+            if isfield(fig, 'caption'), cap = fig.caption; end
+            h{end+1} = sprintf('<p><b>Figure %d:</b> %s</p>', i+1, cap);
             h{end+1} = sprintf('<img src="data:image/png;base64,%s">', b64);
         end
     end
@@ -680,8 +733,10 @@ if isfield(rpt, 'model_structure') && ~isempty(rpt.model_structure)
         % Show only LHS variable names in table (full equations are in Section 2)
         if isfield(ms, 'equations_tex') && ~isempty(ms.equations_tex)
             eqCol = extractLhsFromTex(ms.equations_tex);
-        elseif isfield(ms, 'equations') && ~isempty(ms.equations)
+        elseif isfield(ms, 'equations') && ~isempty(ms.equations) && ischar(ms.equations)
             eqCol = extractLhsFromRaw(ms.equations);
+        elseif isfield(ms, 'equations') && ~isempty(ms.equations) && isnumeric(ms.equations)
+            eqCol = sprintf('%d', ms.equations);
         else
             eqCol = '';
         end
@@ -717,6 +772,25 @@ if isfield(rpt, 'equations_latex') && ~isempty(rpt.equations_latex)
             t{end+1} = ['\begin{equation}' newline eq newline '\end{equation}'];
         end
     end
+elseif isfield(rpt, 'equations') && ~isempty(rpt.equations)
+    % Fallback: rpt.equations is a cell array of LaTeX math strings (possibly
+    % wrapped in $...$). Render each as a numbered equation.
+    t{end+1} = '\begin{align}';
+    eqs = rpt.equations;
+    if ischar(eqs), eqs = {eqs}; end
+    for i = 1:numel(eqs)
+        eq = eqs{i};
+        % Strip surrounding $...$ if present
+        if startsWith(eq, '$') && endsWith(eq, '$')
+            eq = eq(2:end-1);
+        end
+        if i < numel(eqs)
+            t{end+1} = [eq ' \\'];
+        else
+            t{end+1} = eq;
+        end
+    end
+    t{end+1} = '\end{align}';
 end
 
 % 3. Parameters
@@ -779,42 +853,94 @@ end
 % 4. Validation Results
 t{end+1} = '\section{Validation Results}';
 if isfield(rpt, 'tests') && ~isempty(rpt.tests)
-    t{end+1} = '\begin{table}[h]\centering\caption{Test Results}\small';
-    t{end+1} = '\begin{tabularx}{\textwidth}{l X X l r c X}\toprule';
-    t{end+1} = 'Check & Expected & Simulated & Unit & Error & Status & Notes \\\midrule';
-    for i = 1:numel(rpt.tests)
-        tt = rpt.tests(i);
-        errStr = formatErrorPctTex(tt.error_pct);
-        statusStr = formatStatusTex(tt.status);
-        notes = escTex(safeField(tt, 'notes'));
-        unitTex = unitToTex(safeField(tt, 'unit'));
-        % expected/simulated can be numeric or string
-        expStr = escTex(formatValue(tt.expected));
-        simStr = escTex(formatValue(tt.simulated));
-        t{end+1} = sprintf('%s & %s & %s & %s & %s & %s & %s \\\\', ...
-            escTex(tt.name), expStr, simStr, unitTex, ...
-            errStr, statusStr, notes);
+    % Detect format: full (has .error_pct) vs simple (has .result)
+    if isfield(rpt.tests, 'error_pct')
+        % Full format: 7-column table
+        t{end+1} = '\begin{table}[h]\centering\caption{Test Results}\small';
+        t{end+1} = '\begin{tabularx}{\textwidth}{l X X l r c X}\toprule';
+        t{end+1} = 'Check & Expected & Simulated & Unit & Error & Status & Notes \\\midrule';
+        for i = 1:numel(rpt.tests)
+            tt = rpt.tests(i);
+            errStr = formatErrorPctTex(tt.error_pct);
+            statusStr = formatStatusTex(tt.status);
+            notes = escTex(safeField(tt, 'notes'));
+            unitTex = unitToTex(safeField(tt, 'unit'));
+            expStr = escTex(formatValue(tt.expected));
+            simStr = escTex(formatValue(tt.simulated));
+            t{end+1} = sprintf('%s & %s & %s & %s & %s & %s & %s \\\\', ...
+                escTex(tt.name), expStr, simStr, unitTex, ...
+                errStr, statusStr, notes);
+        end
+        t{end+1} = '\bottomrule\end{tabularx}\end{table}';
+    else
+        % Simple format: 5-column table (name, description/expected, simulated, result)
+        t{end+1} = '\begin{table}[h]\centering\caption{Test Results}\small';
+        t{end+1} = '\begin{tabularx}{\textwidth}{l X X X c}\toprule';
+        t{end+1} = 'Test & Expected & Simulated & Description & Result \\\midrule';
+        for i = 1:numel(rpt.tests)
+            tt = rpt.tests(i);
+            expStr = escTex(formatValue(safeField(tt, 'expected')));
+            simStr = escTex(formatValue(safeField(tt, 'simulated')));
+            descStr = escTex(safeField(tt, 'description'));
+            resStr = safeField(tt, 'result');
+            if strcmpi(resStr, 'PASS')
+                resStr = '\textbf{PASS}';
+            elseif strcmpi(resStr, 'FAIL')
+                resStr = '\textcolor{red}{\textbf{FAIL}}';
+            else
+                resStr = escTex(resStr);
+            end
+            t{end+1} = sprintf('%s & %s & %s & %s & %s \\\\', ...
+                escTex(tt.name), expStr, simStr, descStr, resStr);
+        end
+        t{end+1} = '\bottomrule\end{tabularx}\end{table}';
     end
-    t{end+1} = '\bottomrule\end{tabularx}\end{table}';
 end
 
 % 5. Simulation Results (figures)
 t{end+1} = '\section{Simulation Results}';
 if isfield(rpt, 'figures') && ~isempty(rpt.figures)
-    for i = 1:numel(rpt.figures)
-        fig = rpt.figures(i);
-        if isfile(fig.path)
-            [~, fname, fext] = fileparts(fig.path);
-            t{end+1} = '\begin{figure}[h]\centering';
-            t{end+1} = sprintf('\\includegraphics[width=0.9\\textwidth]{figures/%s%s}', fname, fext);
-            % Use htmlToLatex if caption contains HTML entities/tags, else escTex
-            if contains(fig.caption, '&#') || contains(fig.caption, '<sub>') || contains(fig.caption, '<sup>')
-                t{end+1} = sprintf('\\caption{%s}', htmlToLatex(fig.caption));
-            else
-                t{end+1} = sprintf('\\caption{%s}', escTex(fig.caption));
-            end
-            t{end+1} = '\end{figure}';
+    figs = rpt.figures;
+    % Handle cell array of structs
+    if iscell(figs)
+        figArr = [figs{:}];
+    else
+        figArr = figs;
+    end
+    for i = 1:numel(figArr)
+        fig = figArr(i);
+        % Support both .path (absolute) and .file (relative to outputDir)
+        if isfield(fig, 'path') && ~isempty(fig.path)
+            figPath = fig.path;
+        elseif isfield(fig, 'file') && ~isempty(fig.file)
+            figPath = fig.file;  % relative path like 'figures/foo.png'
+        else
+            continue;
         end
+        % Determine the filename for \includegraphics
+        [~, fname, fext] = fileparts(figPath);
+        % If figPath contains 'figures/' prefix, use as-is; otherwise add it
+        if startsWith(figPath, 'figures/') || startsWith(figPath, 'figures\')
+            texPath = strrep(figPath, '\', '/');
+        else
+            texPath = ['figures/' fname fext];
+        end
+        % Check if file exists (try absolute, then relative)
+        fileExists = isfile(figPath);
+        if ~fileExists && isfield(rpt, 'outputDir')
+            fileExists = isfile(fullfile(rpt.outputDir, figPath));
+        end
+        % Always emit the figure (pdflatex will error if missing, but that's
+        % better than silently dropping figures from the report)
+        t{end+1} = '\begin{figure}[h]\centering';
+        t{end+1} = sprintf('\\includegraphics[width=0.9\\textwidth]{%s}', texPath);
+        capText = safeField(fig, 'caption');
+        if contains(capText, '&#') || contains(capText, '<sub>') || contains(capText, '<sup>')
+            t{end+1} = sprintf('\\caption{%s}', htmlToLatex(capText));
+        else
+            t{end+1} = sprintf('\\caption{%s}', escTex(capText));
+        end
+        t{end+1} = '\end{figure}';
     end
 end
 

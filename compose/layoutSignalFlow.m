@@ -428,6 +428,12 @@ for i = 1:numel(subsystemOrder)
     end
 end
 
+% === Step 7: Auto-arrange top level ===
+try
+    Simulink.BlockDiagram.arrangeSystem(mdl);
+catch
+end
+
 end
 
 % =========================================================================
