@@ -75,7 +75,7 @@ Otherwise, skip directly to 11b with the spec's decomposition.
 
 If no block diagram exists in the paper, print "No block diagram found — proceeding to 11a-i (equation structure)."
 
-Present the paper's diagram structure to the user (per feedback memory) and confirm before proceeding.
+In interactive mode, present the paper's diagram structure to the user and confirm before proceeding. In autonomous mode, follow the paper's structure without asking.
 
 ### 11a-i: When no block diagram exists — derive from equation structure
 

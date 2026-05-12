@@ -112,7 +112,7 @@ blocks(k).params = struct('VariableDelayType','Variable transport delay','Maximu
 
 **When to call `getBlockInfo` (beyond the mandatory rule above):**
 - Blocks with mode-dependent behavior (e.g., VTD: "Variable time delay" vs "Variable transport delay")
-- Blocks you haven't used before in this conversation
+- Any non-standard block (not Gain, Sum, Integrator, Constant, Mux/Demux)
 - NOT needed for single-input blocks (Gain, Saturation — LLM knows these well)
 
 ### 8b-ii: Controller structural fidelity (MANDATORY for `controller_strategy: 'replicate'`)
