@@ -112,3 +112,42 @@ function test_info_mode()
     assert(~isempty(info.capabilities));
     assert(any(strcmp(info.capabilities, 'ode')));
 end
+
+%% Test 6: Multi-layer algebraic chain (y1->y2->y3->ODE)
+function test_algebraic_chain()
+    bdclose all;
+    eqStr = '"y1 = a*x" "y2 = y1 + b" "y3 = y2*c" "\dot{z} = y3"';
+    [~, ~, ~, info] = odeBuilder(eqStr, 'test_chain_reg', ...
+        'Params', struct('a',2,'b',3,'c',4,'x',1), ...
+        'IC', struct('z',0));
+    assert(info.nODE == 1);
+    assert(info.nAlgebraic == 3);
+
+    eval(get_param('test_chain_reg', 'InitFcn'));
+    simOut = sim('test_chain_reg', 'StopTime', '1', 'Solver', 'ode45');
+    z_sig = simOut.logsout.getElement('z1');
+    % y1=2, y2=5, y3=20, dot{z}=20 -> z(1s)=20
+    assert(abs(z_sig.Values.Data(end) - 20) < 0.1, ...
+        sprintf('z(1s) should be 20, got %.3f', z_sig.Values.Data(end)));
+    bdclose('test_chain_reg');
+end
+
+%% Test 7: Powertrain-style algebraic chain (F_aero->F_road->a->v)
+function test_powertrain_chain()
+    bdclose all;
+    eqStr = ['"F_aero = rho*v*v/2" "F_roll = C_r*m*g" ' ...
+             '"F_road = F_aero + F_roll" "a = (F_in - F_road)/m" "\dot{v} = a"'];
+    [~, ~, ~, info] = odeBuilder(eqStr, 'test_chain2_reg', ...
+        'Params', struct('rho',1.225,'C_r',0.012,'m',1600,'g',9.81,'F_in',2000), ...
+        'IC', struct('v',0));
+    assert(info.nODE == 1);
+    assert(info.nAlgebraic == 4);
+
+    eval(get_param('test_chain2_reg', 'InitFcn'));
+    simOut = sim('test_chain2_reg', 'StopTime', '5', 'Solver', 'ode45');
+    v_sig = simOut.logsout.getElement('v1');
+    % F_roll=188.4, a0=(2000-188.4)/1600=1.13 -> v(5s)~5.5
+    assert(v_sig.Values.Data(end) > 4.0, ...
+        sprintf('v(5s) should be >4, got %.3f', v_sig.Values.Data(end)));
+    bdclose('test_chain2_reg');
+end

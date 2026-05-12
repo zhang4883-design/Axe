@@ -1318,10 +1318,66 @@ function [m, warnings] = buildSimulinkModel(mdl, c, asts, cellEq, eqTypes, param
                 add_line(mdl, rhsPort, outPH.Inport(1), 'autorouting', 'smart');
             catch
             end
-            m.nodeToBlock(c.varMap(lhsVar)) = h_out;
-            % Map the algebraic output node to the outport for varNode
+            % Map algebraic variable node to the RHS computation block (not
+            % Outport) so downstream consumers can wire FROM it. Outports
+            % have no output port, so edges sourced from algebraic vars were
+            % previously silently skipped.
+            varNodeIdx = c.varMap(lhsVar);
+            blockHandles(varNodeIdx) = rhsH;
+            m.nodeToBlock(varNodeIdx) = rhsH;
+            m.varNode(lhsVar) = rhsH;
+            % Keep Outport mapping separately for createHierarchy
             m.varNode(['/' outName]) = h_out;
         end
+    end
+
+    % --- Second wiring pass: connect algebraic outputs to downstream consumers ---
+    % The first edge-wiring pass skipped edges sourced from algebraic
+    % variables because those nodes had no blockHandles entry yet (they
+    % were excluded from Constant creation and Outport was created after).
+    % Now that algebraic vars map to their RHS blocks, re-wire pending edges.
+    edges = c.G.Edges;
+    nAlgWired = 0;
+    for i = 1:size(edges, 1)
+        srcNode = edges.EndNodes(i, 1);
+        dstNode = edges.EndNodes(i, 2);
+        pri = edges.Priority(i);
+
+        srcOp = ops{srcNode};
+        dstOp = ops{dstNode};
+
+        % Only process edges FROM algebraic output variables
+        if ~any(strcmp(srcOp, m.outputVar)), continue; end
+        if strcmp(dstOp, '='), continue; end
+
+        if ~blockHandles.isKey(srcNode) || ~blockHandles.isKey(dstNode)
+            continue;
+        end
+
+        srcH = blockHandles(srcNode);
+        dstH = blockHandles(dstNode);
+        if srcH == dstH, continue; end
+
+        srcPH = get_param(srcH, 'PortHandles');
+        if isempty(srcPH.Outport), continue; end
+        srcPort = srcPH.Outport(1);
+
+        dstPH = get_param(dstH, 'PortHandles');
+        if pri > numel(dstPH.Inport), continue; end
+        dstPort = dstPH.Inport(pri);
+
+        % Check if already connected
+        existLine = get_param(dstPort, 'Line');
+        if existLine ~= -1, continue; end
+
+        try
+            add_line(mdl, srcPort, dstPort, 'autorouting', 'smart');
+            nAlgWired = nAlgWired + 1;
+        catch
+        end
+    end
+    if nAlgWired > 0
+        fprintf('  Wired %d algebraic chain connection(s)\n', nAlgWired);
     end
 end
 
