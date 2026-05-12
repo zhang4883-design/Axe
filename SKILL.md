@@ -159,6 +159,7 @@ The LLM decides the pipeline path at the end of Phase 4, after reading the full 
 | 11d | `verifyConnections(mdl)` | Verify all ports connected |
 | 11 post | `addSignalLogging(mdl, spec, 'hierarchical')` | Log subsystem outputs |
 | 11i | `layoutSignalFlow(mdl, chain, sources)` | Position subsystems |
+| 6-BU.e | `insertAlgebraicConstraints(mdl, loops)` | Resolve algebraic loops between subsystems |
 | 8c | `addProgrammaticBlocks(mdl, blocks)` | Add Phase 8 blocks |
 | 8e | `layoutSignalFlow(mdl, chain, sources)` | Re-layout after Phase 8 |
 | 10 | `evaluateTests(tests, 'Setpoints', sp)` | Score PASS/CLOSE/FAIL + anti-circular |

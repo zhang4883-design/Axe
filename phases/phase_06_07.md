@@ -95,9 +95,11 @@ Simulink.BlockDiagram.copyContentsToSubSystem(subsysModel_i, [topModel '/' name]
 
 For each subsystem: replace cross-subsystem Constant blocks with Inport blocks, add Outport blocks for states needed by other subsystems, then wire subsystem ports at the top level.
 
-### 6-BU.e: Break algebraic loops
+### 6-BU.e: Resolve algebraic loops
 
-Add **Memory blocks** where MATLAB Function blocks create algebraic loops (they cannot be algebraic loop variables). Typical location: acceleration feedback between subsystems (see Phase 9c).
+Use `insertAlgebraicConstraints(mdl, loops)` to insert Algebraic Constraint blocks at loop boundaries. Prefer AC blocks (exact solution) over Memory blocks (1-step delay approximation). See helper docstring for struct format.
+
+**Fallback: Memory blocks** where the algebraic solver cannot converge (highly nonlinear, discontinuous, or poorly conditioned). Typical location: acceleration feedback between subsystems (see Phase 9c).
 
 ### 6-BU.f: Add programmatic blocks and verify
 
