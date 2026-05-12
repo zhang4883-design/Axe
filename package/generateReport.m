@@ -156,6 +156,23 @@ if isfield(rpt, 'model_structure') && ~isempty(rpt.model_structure)
     if ~isfield(ms, 'equations'), [ms.equations] = deal(''); end
     if ~isfield(ms, 'source'),    [ms.source] = deal(''); end
     if ~isfield(ms, 'report_eq_ref'), [ms.report_eq_ref] = deal(''); end
+    % Auto-compute report_eq_ref from equation counts when all are empty
+    allEmpty = all(cellfun(@isempty, {ms.report_eq_ref}));
+    if allEmpty && isfield(ms, 'equations')
+        eqStart = 1;
+        for i = 1:numel(ms)
+            n = str2double(ms(i).equations);
+            if ~isnan(n) && n > 0
+                eqEnd = eqStart + n - 1;
+                if n == 1
+                    ms(i).report_eq_ref = sprintf('(%d)', eqStart);
+                else
+                    ms(i).report_eq_ref = sprintf('(%d)-(%d)', eqStart, eqEnd);
+                end
+                eqStart = eqEnd + 1;
+            end
+        end
+    end
     rpt.model_structure = ms;
 end
 
