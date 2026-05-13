@@ -393,6 +393,64 @@ web(fullfile(outputDir, 'report.html'), '-browser');
 
 ---
 
+## 12e-anim: Animation (user-triggered)
+
+**Generate an animation only when the user explicitly requests it** (e.g., "animate this", "make a video", "show the motion"). Do not auto-generate.
+
+Good candidates (suggest to user if model fits):
+- CPS/hybrid systems with mode transitions (visualizes switching)
+- Systems with spatial motion (trajectory, bouncing, projectile)
+- Oscillatory/periodic systems where time evolution is interesting
+- Systems where static plots don't convey the dynamics well
+
+**Not worth animating:** steady-state convergence, step responses, parameter sweeps, MIMO systems with many states but no spatial interpretation.
+
+**When generating an animation:**
+
+1. **Create video frames** using MATLAB `VideoWriter` ('MPEG-4'):
+```matlab
+v = VideoWriter(fullfile(figDir, 'animation.mp4'), 'MPEG-4');
+v.FrameRate = 25;
+v.Quality = 85;
+open(v);
+% Loop: draw system state at each time step, writeVideo(v, getframe(fig))
+close(v);
+```
+
+2. **Add sound effects** (optional, for impact/event systems):
+```matlab
+% Synthesize audio: short decaying tone at each event
+Fs = 44100;
+audio = zeros(round(duration*Fs), 1);
+for each event_time:
+    thud = volume * exp(-40*t) .* sin(2*pi*80*t);  % 50ms, 80Hz
+    % Insert at correct sample position
+end
+audiowrite(fullfile(figDir, 'audio.wav'), audio, Fs);
+```
+
+3. **Merge video + audio** with ffmpeg:
+```matlab
+system('ffmpeg -y -i animation.mp4 -i audio.wav -c:v copy -c:a aac -shortest animation_sound.mp4');
+```
+
+4. **Embed in HTML report** (inline base64 for self-contained delivery):
+```matlab
+fid = fopen(videoFile, 'rb'); videoBytes = fread(fid, '*uint8'); fclose(fid);
+encoder = java.util.Base64.getEncoder();
+videoB64 = char(encoder.encodeToString(videoBytes));
+% In HTML: <video controls autoplay loop><source src="data:video/mp4;base64,..." type="video/mp4"></video>
+```
+
+**Tips:**
+- Keep video under 8 seconds (capture the interesting dynamics, cut the boring tail)
+- Use visual cues at events (flash color on impact, mode-colored trail)
+- Scale volume/pitch to physical quantities (harder hit = louder/higher)
+- 25 fps is sufficient; avoid 60fps (memory issues with VideoWriter)
+- Keep file size reasonable (<1 MB for the MP4) to avoid bloating the HTML report
+
+---
+
 ## 12f: Self-Review the Report (MANDATORY)
 
 **After generating the report, review it yourself before declaring complete.** Read the HTML report and check for these common issues:
@@ -447,5 +505,6 @@ Final Deliverable Check:
 - [ ] [Full only] Equation annotations added to subsystems (12a)
 - [ ] [Document mode] Source comparison section included in report (Section 4)
 - [ ] **Self-review (12f) completed — no blank sections, no missing tables**
+- [ ] [If user requested] Animation generated and embedded in report (12e-anim)
 - [ ] Inform user of all output file locations
 ```
