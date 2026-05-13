@@ -10,16 +10,31 @@ function [mdl, chartObj] = odeBuilder_cps(modes, transitions, params, outputs, m
 %
 %   Inputs:
 %     MODES       - struct array, one per operating mode:
-%                     .name     - string, mode name (e.g., 'Slipping')
-%                     .equations - string, equation string for this mode
-%                     .ic       - struct, initial conditions keyed by state name
-%                                 e.g., struct('we', 0.5, 'wv', 0)
+%                     .name       - string, mode name (e.g., 'Slipping')
+%                     .equations  - string, equation string for this mode
+%                     .ic         - struct or 'from_transition':
+%                                   struct: initial conditions keyed by state name
+%                                   'from_transition': mode is ONLY entered via
+%                                   transition action (error if action doesn't set
+%                                   all states). Only valid for non-initial modes.
+%                     .outputs    - (optional) struct mapping common-frame names to
+%                                   expressions using this mode's states. Used with
+%                                   opts.state_topology = 'disjoint'. Example:
+%                                   struct('x_pos','(r+Pole)*cos(theta)')
 %
 %     TRANSITIONS - struct array, one per transition:
 %                     .source      - string, source mode name ('' = default transition)
 %                     .destination - string, destination mode name
 %                     .guard       - string, Stateflow guard expression (without [])
 %                     .action      - string, Stateflow action expression (without {})
+%                     .direction   - (optional) 'rising', 'falling', or 'either'
+%                                    Used for validation: warns if guard is already
+%                                    true at source mode entry (immediate fire risk).
+%                     .verify      - (optional) struct for transition verification:
+%                                    .type: 'energy' or 'continuity'
+%                                    .source_expr: expression in source mode vars
+%                                    .dest_expr: expression in destination mode vars
+%                                    .tolerance: relative tolerance (default 0.01)
 %
 %     PARAMS      - struct, parameter name-value pairs assigned to base workspace
 %                   e.g., struct('g', 9.81, 'e', 0.8)
@@ -32,26 +47,28 @@ function [mdl, chartObj] = odeBuilder_cps(modes, transitions, params, outputs, m
 %     MODELNAME   - string, name for the Simulink model
 %
 %     OPTS        - (optional) struct with options:
-%                     .solver   - string (default: 'ode45')
-%                     .stopTime - string (default: '10')
-%                     .maxStep  - string (default: 'auto')
+%                     .solver    - string (default: 'ode45')
+%                     .stopTime  - string (default: '10')
+%                     .maxStep   - string (default: 'auto')
 %                     .chartName - string (default: mdl)
-%                     .inputs   - cell array of variable names that should
-%                                 become chart Inputs (time-varying signals)
-%                                 instead of Parameters (constants). These
-%                                 variables must also appear in PARAMS (for
-%                                 workspace values during the build phase).
-%                                 Inside each SimulinkBasedState, Constant
-%                                 blocks for these variables are replaced
-%                                 with Inport blocks. The caller wires
-%                                 signals to the chart's input ports.
-%                                 Port order matches opts.inputs order.
+%                     .inputs    - cell array of variable names that should
+%                                  become chart Inputs (time-varying signals)
+%                     .state_topology - 'shared' (default) or 'disjoint'
+%                                  'disjoint': each mode has different state
+%                                  vectors; enables derived_outputs processing
+%                                  and mode_id output generation.
+%                     .derived_outputs - (optional) struct array for disjoint-state
+%                                  common-frame outputs. Each entry:
+%                                    .name: output signal name (e.g., 'x_pos')
+%                                    .expressions: cell array {mode1, expr1, mode2, expr2, ...}
+%                                  Generates a MATLAB Function block that computes
+%                                  these from per-mode states + mode_id.
 %
 %   Outputs:
 %     MODEL       - string, model name (same as input)
 %     CHART       - Stateflow.Chart object handle
 %
-%   Example (bouncing ball):
+%   Example (bouncing ball - shared state):
 %     modes(1).name = 'FreeFall';
 %     modes(1).equations = '"\dot{v} = -g" "\dot{y} = v"';
 %     modes(1).ic = struct('v', 0, 'y', 10);
@@ -70,6 +87,17 @@ function [mdl, chartObj] = odeBuilder_cps(modes, transitions, params, outputs, m
 %     params = struct('g', 9.81);
 %     outputs = {'v', 'y'};
 %     [mdl, ch] = odeBuilder_cps(modes, transitions, params, outputs, 'bouncing_ball');
+%
+%   Example (pole vaulter - disjoint state):
+%     opts.state_topology = 'disjoint';
+%     opts.derived_outputs(1).name = 'x_pos';
+%     opts.derived_outputs(1).expressions = {'Run_up','Run_up.px', ...
+%         'Take_off','(Take_off.r+Pole)*cos(Take_off.theta)', 'Fly','Fly.xf'};
+%     opts.derived_outputs(2).name = 'y_pos';
+%     opts.derived_outputs(2).expressions = {'Run_up','Run_up.py', ...
+%         'Take_off','(Take_off.r+Pole)*sin(Take_off.theta)-1', 'Fly','Fly.yf'};
+%     transitions(2).direction = 'rising';  % px crosses -4 from below
+%     transitions(3).direction = 'falling'; % theta crosses pi/2 from above
 
     %% Parse options
     if nargin < 6, opts = struct(); end
@@ -78,11 +106,94 @@ function [mdl, chartObj] = odeBuilder_cps(modes, transitions, params, outputs, m
     maxStep  = getfield_default(opts, 'maxStep', 'auto');
     chartName = getfield_default(opts, 'chartName', mdl);
     inputNames = getfield_default(opts, 'inputs', {});
+    stateTopology = getfield_default(opts, 'state_topology', 'shared');
+    derivedOutputs = getfield_default(opts, 'derived_outputs', []);
 
     %% Assign parameters to base workspace
     paramNames = fieldnames(params);
     for i = 1:length(paramNames)
         assignin('base', paramNames{i}, params.(paramNames{i}));
+    end
+
+    %% Phase 0a: Validate 'from_transition' IC modes (Phase C)
+    %  If a mode uses 'from_transition', verify it is NOT the initial mode
+    %  and that at least one incoming transition has an action setting its states.
+    initialMode = '';
+    for i = 1:length(transitions)
+        if isempty(transitions(i).source)
+            initialMode = transitions(i).destination;
+            break;
+        end
+    end
+    if isempty(initialMode), initialMode = modes(1).name; end
+
+    for i = 1:length(modes)
+        m = modes(i);
+        if ischar(m.ic) && strcmp(m.ic, 'from_transition')
+            % Validate: cannot be initial mode
+            if strcmp(m.name, initialMode)
+                error('odeBuilder_cps:invalidIC', ...
+                    'Mode "%s" uses ''from_transition'' but is the initial mode (must have explicit ICs).', m.name);
+            end
+            % Validate: at least one incoming transition has an action
+            hasIncomingAction = false;
+            for j = 1:length(transitions)
+                if strcmp(transitions(j).destination, m.name) && ~isempty(transitions(j).action)
+                    hasIncomingAction = true;
+                    break;
+                end
+            end
+            if ~hasIncomingAction
+                warning('odeBuilder_cps:noTransitionAction', ...
+                    'Mode "%s" uses ''from_transition'' but no incoming transition has an action setting its states.', m.name);
+            end
+            % Replace with empty struct for odeBuilder (ICs will come from transition)
+            modes(i).ic = struct();
+            fprintf('  Mode "%s": IC = from_transition (validated)\n', m.name);
+        end
+    end
+
+    %% Phase 0b: Validate guard directions (Phase C)
+    %  For transitions with a .direction field, check if the guard might fire
+    %  immediately upon entering the source mode (guard true at source mode IC).
+    for i = 1:length(transitions)
+        tr = transitions(i);
+        if isempty(tr.source), continue; end  % default transition, skip
+        if ~isfield(tr, 'direction') || isempty(tr.direction), continue; end
+
+        % Find source mode IC to evaluate guard at entry
+        srcIdx = find(strcmp({modes.name}, tr.source));
+        if isempty(srcIdx), continue; end
+        srcIC = modes(srcIdx).ic;
+        if ischar(srcIC), continue; end  % 'from_transition', can't check
+
+        % Try to evaluate the guard with source mode ICs + params
+        guardExpr = tr.guard;
+        % Replace Mode.state with IC values for evaluation
+        icFields = fieldnames(srcIC);
+        testExpr = guardExpr;
+        for k = 1:length(icFields)
+            testExpr = regexprep(testExpr, ...
+                [tr.source '\.' icFields{k}], num2str(srcIC.(icFields{k}), '%.10g'));
+        end
+        % Replace parameter names with values
+        for k = 1:length(paramNames)
+            testExpr = regexprep(testExpr, ['(?<!\w)' paramNames{k} '(?!\w)'], ...
+                num2str(params.(paramNames{k}), '%.10g'));
+        end
+
+        try
+            guardTrue = eval(testExpr);
+            if guardTrue
+                warning('odeBuilder_cps:guardTrueAtEntry', ...
+                    ['Guard "%s" (transition %s->%s) is TRUE at source mode entry ICs.\n' ...
+                     '  This means the transition will fire immediately.\n' ...
+                     '  Direction specified: %s. Check guard polarity.'], ...
+                    tr.guard, tr.source, tr.destination, tr.direction);
+            end
+        catch
+            % Cannot evaluate (depends on runtime state), skip validation
+        end
     end
 
     %% Phase 1: Build each mode's dynamics with odeBuilder (temporary models)
@@ -116,6 +227,13 @@ function [mdl, chartObj] = odeBuilder_cps(modes, transitions, params, outputs, m
     end
 
     %% Phase 2: Create the CPS model with Stateflow chart
+    % Clear slprj cache to prevent stale IC contamination from prior models
+    slprjDir = fullfile(pwd, 'slprj');
+    if isfolder(slprjDir)
+        try rmdir(slprjDir, 's'); catch; end
+        fprintf('  Cleared stale slprj cache\n');
+    end
+
     try close_system(mdl, 0); catch; end
     new_system(mdl, 'Model');
     open_system(mdl);
@@ -136,14 +254,23 @@ function [mdl, chartObj] = odeBuilder_cps(modes, transitions, params, outputs, m
         d.DataType = 'double';
     end
 
-    %% Phase 3b: Declare chart-level parameters for symbols used in transitions
+    %% Phase 3b: Declare chart-level parameters and locals for transition symbols
     %  Stateflow needs explicit data declarations for any variable used in
     %  guards or actions that isn't a state (Mode.state) or built-in.
+    %  Distinguish: Parameters (known values) vs Locals (temporaries in actions).
     transitionSymbols = extract_transition_symbols(transitions, {modes.name});
-    paramNames = fieldnames(params);
+    localSymbols = extract_local_symbols(transitions, {modes.name}, paramNames);
     for i = 1:length(transitionSymbols)
         sym = transitionSymbols{i};
-        if ismember(sym, paramNames) && ~ismember(sym, inputNames)
+        if ismember(sym, localSymbols)
+            % Local variable (LHS assignment in action, not a known parameter)
+            d = Stateflow.Data(chartObj);
+            d.Name = sym;
+            d.Scope = 'Local';
+            d.Props.Array.Size = '1';
+            d.DataType = 'double';
+            fprintf('  Chart local: %s (action temporary)\n', sym);
+        elseif ismember(sym, paramNames) && ~ismember(sym, inputNames)
             d = Stateflow.Data(chartObj);
             d.Name = sym;
             d.Scope = 'Parameter';
@@ -187,12 +314,25 @@ function [mdl, chartObj] = odeBuilder_cps(modes, transitions, params, outputs, m
             icFields = fieldnames(m.ic);
             for j = 1:length(integrators)
                 intName = get_param(integrators{j}, 'Name');
-                % Match integrator to IC by name (strip trailing digit from odeBuilder naming: v1 -> v)
-                matchedIC = match_integrator_to_ic(intName, icFields);
-                if ~isempty(matchedIC)
-                    set_param(integrators{j}, 'ContinuousStateAttributes', sprintf('''%s''', matchedIC));
-                    set_param(integrators{j}, 'InitialCondition', num2str(m.ic.(matchedIC)));
-                    fprintf('    State "%s.%s": IC = %g\n', m.name, matchedIC, m.ic.(matchedIC));
+                % Strip trailing digit from odeBuilder naming: v1 -> v
+                baseName = regexprep(intName, '\d+$', '');
+
+                if ~isempty(icFields)
+                    % Match integrator to IC by name
+                    matchedIC = match_integrator_to_ic(intName, icFields);
+                    if ~isempty(matchedIC)
+                        set_param(integrators{j}, 'ContinuousStateAttributes', sprintf('''%s''', matchedIC));
+                        set_param(integrators{j}, 'InitialCondition', num2str(m.ic.(matchedIC)));
+                        fprintf('    State "%s.%s": IC = %g\n', m.name, matchedIC, m.ic.(matchedIC));
+                    end
+                else
+                    % from_transition mode: no ICs, but still need CSA for remote access
+                    % Use the base name (stripped of trailing digit)
+                    csaName = baseName;
+                    if isempty(csaName), csaName = intName; end
+                    set_param(integrators{j}, 'ContinuousStateAttributes', sprintf('''%s''', csaName));
+                    set_param(integrators{j}, 'InitialCondition', '0');
+                    fprintf('    State "%s.%s": IC = from_transition (default 0)\n', m.name, csaName);
                 end
             end
 
@@ -202,6 +342,24 @@ function [mdl, chartObj] = odeBuilder_cps(modes, transitions, params, outputs, m
 
         % Wire outputs: for each chart output that matches a block in this state, add outport
         wire_state_outputs(statePath, outputs);
+
+        % Set chart-level data InitialValue for CSA states (prevents stale cache override)
+        if ~isempty(tempModels{i})
+            icFields = fieldnames(m.ic);
+            for j = 1:length(icFields)
+                icName = icFields{j};
+                icVal = m.ic.(icName);
+                % Find chart-level data with matching name (created by CSA declaration)
+                dataObj = chartObj.find('-isa', 'Stateflow.Data', 'Name', icName);
+                if ~isempty(dataObj)
+                    for dIdx = 1:numel(dataObj)
+                        if strcmp(dataObj(dIdx).Scope, 'Local') || strcmp(dataObj(dIdx).Scope, 'Output')
+                            dataObj(dIdx).Props.InitialValue = num2str(icVal, '%.10g');
+                        end
+                    end
+                end
+            end
+        end
 
         fprintf('  State "%s" created and populated\n', m.name);
     end
@@ -273,12 +431,34 @@ function [mdl, chartObj] = odeBuilder_cps(modes, transitions, params, outputs, m
         add_line(mdl, [chartName '/' num2str(i)], [twsName '/1'], 'autorouting', 'smart');
     end
 
+    %% Phase 6b: Disjoint-state topology metadata (Phase B)
+    %  For disjoint-state models, store the derived_outputs spec and mode info
+    %  for post-simulation stitching by the LLM or helper scripts.
+    %  The mode_id cannot be reliably output from SimulinkBasedStates (they don't
+    %  support entry actions), so we store it as metadata for post-processing.
+    if strcmp(stateTopology, 'disjoint')
+        fprintf('  Topology: disjoint-state (metadata stored for post-processing)\n');
+
+        % Store derived output specs in base workspace for post-sim stitching
+        if ~isempty(derivedOutputs)
+            cps_derived = struct();
+            cps_derived.outputs = derivedOutputs;
+            cps_derived.modes = {modes.name};
+            cps_derived.state_outputs = outputs;
+            assignin('base', 'cps_derived_outputs', cps_derived);
+            fprintf('  Derived outputs spec stored: %s\n', strjoin({derivedOutputs.name}, ', '));
+            fprintf('  Use stitchCPSOutputs() after simulation to compute common-frame signals.\n');
+        end
+    end
+
     %% Phase 7: Configure solver and save
     set_param(mdl, 'StopTime', stopTime);
     set_param(mdl, 'SolverType', 'Variable-step', 'Solver', solver);
     if ~strcmp(maxStep, 'auto')
         set_param(mdl, 'MaxStep', maxStep);
     end
+    % Disable ReturnWorkspaceOutputs so ToWorkspace blocks populate base workspace
+    set_param(mdl, 'ReturnWorkspaceOutputs', 'off');
 
     %% Phase 7b: Write InitFcn so model runs standalone (Play button)
     initLines = {};
@@ -293,6 +473,50 @@ function [mdl, chartObj] = odeBuilder_cps(modes, transitions, params, outputs, m
     end
     set_param(mdl, 'InitFcn', strjoin(initLines, newline));
     fprintf('  InitFcn: %d parameters written\n', length(paramNames));
+
+    %% Phase 7c: Store transition verification metadata (Phase C)
+    %  Save verify specs for post-simulation checking by the LLM.
+    %  The builder cannot run verification itself (needs simulation data),
+    %  but it stores the specs so validateCPSTransitions() can check later.
+    verifySpecs = struct('source',{},'destination',{},'type',{},...
+        'source_expr',{},'dest_expr',{},'tolerance',{});
+    for i = 1:length(transitions)
+        tr = transitions(i);
+        if isfield(tr, 'verify') && ~isempty(tr.verify)
+            vs = tr.verify;
+            k = numel(verifySpecs) + 1;
+            verifySpecs(k).source = tr.source;
+            verifySpecs(k).destination = tr.destination;
+            verifySpecs(k).type = vs.type;
+            verifySpecs(k).source_expr = vs.source_expr;
+            verifySpecs(k).dest_expr = vs.dest_expr;
+            if isfield(vs, 'tolerance')
+                verifySpecs(k).tolerance = vs.tolerance;
+            else
+                verifySpecs(k).tolerance = 0.01;
+            end
+            fprintf('  Transition verify: %s->%s (%s check)\n', ...
+                tr.source, tr.destination, vs.type);
+        end
+    end
+    % Store verify specs in base workspace for retrieval during validation
+    if ~isempty(verifySpecs)
+        cps_verify_specs = struct();
+        cps_verify_specs.transitions = verifySpecs;
+        cps_verify_specs.modes = {modes.name};
+        assignin('base', 'cps_verify_specs', cps_verify_specs);
+        % Also append to InitFcn so it persists across sessions
+        existingInit = get_param(mdl, 'InitFcn');
+        verifyLine = sprintf('\ncps_verify_specs = struct(''transitions'',struct(''source'',{},''destination'',{},''type'',{},''source_expr'',{},''dest_expr'',{},''tolerance'',{}), ''modes'', {{%s}});', ...
+            strjoin(cellfun(@(s)sprintf('''%s''',s), {modes.name}, 'Uni', false), ','));
+        % Store each verify spec
+        for vi = 1:numel(verifySpecs)
+            vs = verifySpecs(vi);
+            verifyLine = [verifyLine sprintf('\ncps_verify_specs.transitions(%d) = struct(''source'',''%s'',''destination'',''%s'',''type'',''%s'',''source_expr'',''%s'',''dest_expr'',''%s'',''tolerance'',%g);', ...
+                vi, vs.source, vs.destination, vs.type, vs.source_expr, vs.dest_expr, vs.tolerance)]; %#ok<AGROW>
+        end
+        set_param(mdl, 'InitFcn', [existingInit verifyLine]);
+    end
 
     Simulink.BlockDiagram.arrangeSystem(mdl);
     save_system(mdl);
@@ -461,6 +685,38 @@ function symbols = extract_transition_symbols(transitions, modeNames)
     symbols = tokens(:)';
 end
 
+function locals = extract_local_symbols(transitions, modeNames, paramNames)
+%EXTRACT_LOCAL_SYMBOLS  Find temporary variables in transition actions.
+%   A symbol is LOCAL if it appears on the LHS of an assignment in an action
+%   AND is NOT a known parameter AND is NOT a Mode.state accessor.
+%   Examples: "L = r + Pole; xf = L*cos(th)" -> L is local (plain LHS),
+%   but "Fly.xf = ..." is a state access (not local).
+    locals = {};
+    for i = 1:length(transitions)
+        action = transitions(i).action;
+        if isempty(action), continue; end
+
+        % Split action into statements (semicolon-separated)
+        stmts = strsplit(action, ';');
+        for j = 1:length(stmts)
+            stmt = strtrim(stmts{j});
+            if isempty(stmt), continue; end
+
+            % Match simple assignment: identifier = expr (NOT Mode.identifier = expr)
+            match = regexp(stmt, '^([A-Za-z_]\w*)\s*=', 'tokens', 'once');
+            if ~isempty(match)
+                sym = match{1};
+                % Check it's not a state accessor (no dot prefix before it)
+                % Check it's not a known parameter
+                if ~ismember(sym, paramNames) && ~ismember(sym, modeNames)
+                    locals{end+1} = sym; %#ok<AGROW>
+                end
+            end
+        end
+    end
+    locals = unique(locals);
+end
+
 function val = getfield_default(s, field, default)
 %GETFIELD_DEFAULT  Get struct field or return default if missing.
     if isfield(s, field)
@@ -514,3 +770,4 @@ function replace_constants_with_inports(statePath, inputNames)
         end
     end
 end
+

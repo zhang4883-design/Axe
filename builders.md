@@ -198,17 +198,72 @@ add_block('simulink/Sources/From Workspace', [mdl '/F_input'], ...
 add_line(mdl, 'F_input/1', 'chartName/1', 'autorouting', 'smart');
 ```
 
+### CPS Topology Classification
+
+Two fundamental patterns exist. The LLM must identify which one applies:
+
+| Aspect | Shared-state | Disjoint-state |
+|--------|-------------|----------------|
+| State vector | Same across all modes | Different per mode |
+| Example | PLL (3 modes, same [vi,vp1,vp,φv,φref]) | Pole vaulter (Run_up:[px,py,vx,vy], Take_off:[r,θ,...]) |
+| Outputs | Plot any state directly (always meaningful) | Stale after mode exit; need common-frame transform |
+| Transition action | Simple reset (φ = φ-1) | Coordinate transform (Cartesian→polar) |
+| Validation | Check non-reset states are continuous | Check physical invariants (energy conservation) |
+
+**Disjoint-state pitfalls:**
+- Logged outputs hold stale values after mode exit (flat line)
+- Must stitch signals in a common coordinate frame for plotting
+- Transition actions are effectively inverse kinematics — silent bugs if wrong
+
+### Local Variable Detection in Transition Actions
+
+The builder auto-classifies symbols in transition guards/actions:
+- **Parameters:** symbols that exist in the `params` struct → `Scope = 'Parameter'`
+- **Locals:** symbols that appear on the LHS of `var = expr` in actions AND are NOT in params → `Scope = 'Local'`
+- **State accessors:** `ModeName.state` patterns → already handled by Stateflow
+
+Example: `'L = Take_off.r + Pole; Fly.xf = L*cos(th)'` → `L` is Local (temporary), `Pole` is Parameter.
+
+### CSA Initialization (Critical)
+
+Stateflow has **two** IC mechanisms for ContinuousStateAttributes states:
+1. Integrator IC block value (set by odeBuilder)
+2. Chart-level `Stateflow.Data` `Props.InitialValue`
+
+The builder now sets **both** from `modes(i).ic`. It also clears `slprj/` cache before build to prevent stale IC contamination from previously loaded models with the same name.
+
+### Disjoint-State Post-Simulation Workflow
+
+For `opts.state_topology = 'disjoint'`, outputs are stitched after simulation:
+
+```matlab
+% After simulation:
+cps_derived = evalin('base', 'cps_derived_outputs');
+stitched = stitchCPSOutputs(cps_derived, params);
+plot(stitched.x_pos.Time, stitched.x_pos.Data);
+
+% Transition verification (energy/continuity checks):
+% Requires mode_id_log in workspace (inferred from state activity)
+results = validateCPSTransitions(mdl, simOut);
+```
+
+**Why post-simulation?** SimulinkBasedStates do not support `entry`/`during` actions, so `mode_id` cannot be reliably output from within the chart. Mode identity is inferred from which states are actively changing.
+
 ### Internal Phases
 
-`odeBuilder_cps` runs 7 phases internally:
+`odeBuilder_cps` runs these phases internally:
 
+- **Phase 0a** — Validate `from_transition` modes (not initial, has incoming action)
+- **Phase 0b** — Validate guard directions (warn if guard true at source mode ICs)
 1. **Build per-mode dynamics** — calls `odeBuilder` for each mode with non-empty equations
-2. **Create Simulink model and Stateflow chart** — `ChartUpdate = 'CONTINUOUS'`, `ActionLanguage = 'MATLAB'`
+2. **Create Simulink model and Stateflow chart** — clears `slprj` cache, `ChartUpdate = 'CONTINUOUS'`, `ActionLanguage = 'MATLAB'`
 3. **Declare chart-level output data** — one `Stateflow.Data` with `Scope = 'Output'` per output name
-4. **Declare chart-level parameters** — auto-detects symbols in guards/actions, creates `Stateflow.Data` with `Scope = 'Parameter'`
-5. **Create SimulinkBasedStates and copy dynamics** — sets `ContinuousStateAttributes` on integrators for remote access
-6. **Add transitions** — creates `Stateflow.Transition` with guards and actions, auto-positions
-7. **Configure solver, add logging, save** — adds `ToWorkspace` blocks, sets solver/stopTime
+3b. **Declare chart-level parameters and locals** — auto-detects symbols; classifies as Parameter (known value) or Local (action temporary)
+4. **Create SimulinkBasedStates and copy dynamics** — sets `ContinuousStateAttributes` + `Props.InitialValue` on integrators; handles `from_transition` modes (CSA with IC=0)
+5. **Add transitions** — creates `Stateflow.Transition` with guards and actions, auto-positions
+6. **Add logging** — `ToWorkspace` blocks for each chart output
+6b. **Disjoint-state metadata** — stores `cps_derived_outputs` in workspace (if `state_topology='disjoint'`)
+7. **Configure solver, InitFcn, save** — solver/stopTime, `ReturnWorkspaceOutputs = 'off'`, stores verify specs
 
 ### Stateflow API Details
 
