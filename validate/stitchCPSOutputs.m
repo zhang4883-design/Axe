@@ -86,7 +86,39 @@ for mIdx = 1:nModes
 end
 
 % Assign mode at each sample: whichever mode has most activity
-[~, modeAssignment] = max(modeActivity, [], 2);
+[maxAct, modeAssignment] = max(modeActivity, [], 2);
+
+% Break ties at duplicate timestamps (Stateflow zero-crossing events):
+% At transition instants, both source and destination states jump. The source
+% states are being zeroed/reset; the destination states receive meaningful values.
+% Tiebreaker: pick the mode whose referenced states have larger absolute values.
+for i = 2:N
+    % Check for tie: multiple modes share the max activity
+    if sum(modeActivity(i,:) == maxAct(i)) > 1 && maxAct(i) > 0
+        % Tie — use state magnitudes as tiebreaker
+        modeMagnitude = zeros(1, nModes);
+        for mIdx = 1:nModes
+            if modeActivity(i, mIdx) == maxAct(i)
+                for dIdx = 1:length(outputs)
+                    exprs = outputs(dIdx).expressions;
+                    for eIdx = 1:2:length(exprs)
+                        if strcmp(exprs{eIdx}, modeNames{mIdx})
+                            expr = exprs{eIdx+1};
+                            tokens = regexp(expr, [modeNames{mIdx} '\.(\w+)'], 'tokens');
+                            for tk = 1:length(tokens)
+                                sName = tokens{tk}{1};
+                                if isfield(stateData, sName)
+                                    modeMagnitude(mIdx) = modeMagnitude(mIdx) + abs(stateData.(sName).Data(i));
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        [~, modeAssignment(i)] = max(modeMagnitude);
+    end
+end
 
 % Handle samples where no mode is active (all zeros)
 % Use forward-fill: hold the last active mode. Default to mode 1 at start.
