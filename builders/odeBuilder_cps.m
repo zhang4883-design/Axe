@@ -446,6 +446,8 @@ function [mdl, chartObj] = odeBuilder_cps(modes, transitions, params, outputs, m
             cps_derived.modes = {modes.name};
             cps_derived.state_outputs = outputs;
             assignin('base', 'cps_derived_outputs', cps_derived);
+            % Mark for InitFcn persistence (serialized in Phase 7b)
+            derivedOutputsForInit = cps_derived;
             fprintf('  Derived outputs spec stored: %s\n', strjoin({derivedOutputs.name}, ', '));
             fprintf('  Use stitchCPSOutputs() after simulation to compute common-frame signals.\n');
         end
@@ -516,6 +518,31 @@ function [mdl, chartObj] = odeBuilder_cps(modes, transitions, params, outputs, m
                 vi, vs.source, vs.destination, vs.type, vs.source_expr, vs.dest_expr, vs.tolerance)]; %#ok<AGROW>
         end
         set_param(mdl, 'InitFcn', [existingInit verifyLine]);
+    end
+
+    %% Phase 7d: Persist cps_derived_outputs in InitFcn (Phase B fix)
+    %  Without this, derived outputs are lost when model is reloaded in a
+    %  fresh MATLAB session (assignin only stores to current workspace).
+    if exist('derivedOutputsForInit', 'var') && ~isempty(derivedOutputsForInit)
+        existingInit = get_param(mdl, 'InitFcn');
+        derivedLine = sprintf('\n%% Derived outputs for stitchCPSOutputs (auto-generated)');
+        derivedLine = [derivedLine sprintf('\ncps_derived_outputs = struct();')];
+        % Modes
+        modeStr = strjoin(cellfun(@(s)sprintf('''%s''',s), derivedOutputsForInit.modes, 'Uni', false), ',');
+        derivedLine = [derivedLine sprintf('\ncps_derived_outputs.modes = {%s};', modeStr)];
+        % State outputs
+        stateStr = strjoin(cellfun(@(s)sprintf('''%s''',s), derivedOutputsForInit.state_outputs, 'Uni', false), ',');
+        derivedLine = [derivedLine sprintf('\ncps_derived_outputs.state_outputs = {%s};', stateStr)];
+        % Outputs (struct array with .name and .expressions)
+        for doi = 1:numel(derivedOutputsForInit.outputs)
+            dout = derivedOutputsForInit.outputs(doi);
+            exprParts = cellfun(@(s)sprintf('''%s''',s), dout.expressions, 'Uni', false);
+            exprStr = strjoin(exprParts, ',');
+            derivedLine = [derivedLine sprintf('\ncps_derived_outputs.outputs(%d).name = ''%s'';', doi, dout.name)]; %#ok<AGROW>
+            derivedLine = [derivedLine sprintf('\ncps_derived_outputs.outputs(%d).expressions = {%s};', doi, exprStr)]; %#ok<AGROW>
+        end
+        set_param(mdl, 'InitFcn', [existingInit derivedLine]);
+        fprintf('  InitFcn: cps_derived_outputs persisted (%d derived outputs)\n', numel(derivedOutputsForInit.outputs));
     end
 
     Simulink.BlockDiagram.arrangeSystem(mdl);

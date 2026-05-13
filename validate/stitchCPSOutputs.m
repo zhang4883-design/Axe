@@ -88,10 +88,18 @@ end
 % Assign mode at each sample: whichever mode has most activity
 [~, modeAssignment] = max(modeActivity, [], 2);
 
-% Handle initial samples where no mode is active yet (all zeros)
-% Default to mode 1 (initial mode)
+% Handle samples where no mode is active (all zeros)
+% Use forward-fill: hold the last active mode. Default to mode 1 at start.
 zeroRows = all(modeActivity == 0, 2);
-modeAssignment(zeroRows) = 1;
+modeAssignment(zeroRows) = 0;  % mark for fill
+lastMode = 1;  % initial mode default
+for i = 1:N
+    if modeAssignment(i) == 0
+        modeAssignment(i) = lastMode;
+    else
+        lastMode = modeAssignment(i);
+    end
+end
 
 % Assign parameter values to local scope for eval
 paramNames = fieldnames(params);
