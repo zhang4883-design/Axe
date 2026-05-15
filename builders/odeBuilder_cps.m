@@ -343,6 +343,9 @@ function [mdl, chartObj] = odeBuilder_cps(modes, transitions, params, outputs, m
         % Wire outputs: for each chart output that matches a block in this state, add outport
         wire_state_outputs(statePath, outputs);
 
+        % Remove outports that have no source (foreign to this mode)
+        delete_unconnected_outports(statePath);
+
         % Set chart-level data InitialValue for CSA states (prevents stale cache override)
         if ~isempty(tempModels{i})
             icFields = fieldnames(m.ic);
@@ -672,6 +675,33 @@ function wire_state_outputs(statePath, outputs)
                 end
             end
         end
+    end
+end
+
+function delete_unconnected_outports(statePath)
+%DELETE_UNCONNECTED_OUTPORTS  Remove outport blocks with no source connection.
+%   Stateflow auto-creates outports in every SimulinkBasedState for each chart
+%   Output data item. Modes that don't produce a given output should have that
+%   outport deleted — Stateflow will output 0 for missing outports automatically.
+%   Deletes in reverse port order to avoid port renumbering issues.
+    outports = find_system(statePath, 'SearchDepth', 1, 'BlockType', 'Outport');
+    toDelete = {};
+    for i = 1:length(outports)
+        lh = get_param(outports{i}, 'LineHandles');
+        if lh.Inport == -1
+            toDelete{end+1} = outports{i}; %#ok<AGROW>
+        end
+    end
+    % Delete in reverse port order to avoid renumbering cascade
+    portNums = zeros(length(toDelete), 1);
+    for i = 1:length(toDelete)
+        portNums(i) = str2double(get_param(toDelete{i}, 'Port'));
+    end
+    [~, sortIdx] = sort(portNums, 'descend');
+    for i = 1:length(toDelete)
+        name = get_param(toDelete{sortIdx(i)}, 'Name');
+        delete_block(toDelete{sortIdx(i)});
+        fprintf('    Removed unused outport: %s\n', name);
     end
 end
 

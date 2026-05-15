@@ -4,9 +4,15 @@ function info = getBlockInfo(library)
 %
 %   Instantiates the block in a temporary model and extracts:
 %     - Block description (physics/math)
-%     - Port count and labels
+%     - Port count and labels (signal ports)
+%     - Physical port domains (Simscape blocks — via domain probing)
 %     - Dialog parameters (filtered to physics-relevant ones)
 %     - Parameter enum options
+%
+%   For Simscape blocks, automatically probes each physical port (LConn/RConn)
+%   against domain references to determine whether it is electrical, translational,
+%   rotational, thermal, hydraulic, or physical_signal. This eliminates guessing
+%   port mappings for unknown blocks.
 %
 %   This replaces a static lookup table by querying the real Simulink library.
 %   The LLM reads this output to understand port contracts and wiring.
@@ -19,22 +25,32 @@ function info = getBlockInfo(library)
 %       .library      — the library path (echo back)
 %       .blockType    — Simulink BlockType string
 %       .description  — BlockDescription text (math/physics of the block)
-%       .ports        — struct with .numInputs, .numOutputs
+%       .ports        — struct with .numInputs, .numOutputs, .numLConn, .numRConn
+%       .isSimscape   — true if block has physical (conserving/PS) ports
+%       .physicalPorts — (Simscape only) struct array:
+%                        .id ('LConn1','RConn2',...), .side, .index, .domain
+%                        Domain is one of: 'electrical', 'translational',
+%                        'rotational', 'thermal', 'hydraulic', 'physical_signal',
+%                        or 'unknown'
 %       .portLabels   — struct with .inputs{}, .outputs{} (cell arrays of label strings)
 %       .params       — struct array of physics-relevant parameters:
 %                       .name, .value, .type, .options (enum values if any)
 %       .isMasked     — true if block is a masked subsystem
 %
-%   Example:
-%     info = getBlockInfo('simulink/Continuous/Variable Transport Delay');
-%     % info.description = 'Apply a delay to the first input signal...'
-%     % info.ports.numInputs = 2
-%     % info.portLabels.inputs = {'', 'speed'}
-%     % info.params(1).name = 'VariableDelayType'
-%     % info.params(1).options = {'Variable time delay', 'Variable transport delay'}
-%
+%   Example (Simulink):
 %     info = getBlockInfo('simulink/Continuous/PID Controller');
 %     % info.params includes Controller, P, I, D, N, AntiWindupMode, etc.
+%
+%   Example (Simscape — multi-domain):
+%     info = getBlockInfo('fl_lib/Electrical/Electrical Elements/Translational Electromechanical Converter');
+%     % info.physicalPorts:
+%     %   LConn1 = electrical, LConn2 = translational
+%     %   RConn1 = electrical, RConn2 = translational
+%
+%   Example (Simscape — controlled source with PS input):
+%     info = getBlockInfo('fl_lib/Electrical/Electrical Sources/Controlled Voltage Source');
+%     % info.physicalPorts:
+%     %   LConn1 = electrical, RConn1 = physical_signal, RConn2 = electrical
 
 info = struct();
 info.library = library;
@@ -104,6 +120,69 @@ if info.isMasked
     end
 end
 
+% === Physical ports (Simscape) ===
+ph = get_param(blkPath, 'PortHandles');
+nLConn = 0; nRConn = 0;
+if isfield(ph, 'LConn'), nLConn = numel(ph.LConn); end
+if isfield(ph, 'RConn'), nRConn = numel(ph.RConn); end
+info.ports.numLConn = nLConn;
+info.ports.numRConn = nRConn;
+info.isSimscape = (nLConn + nRConn) > 0;
+
+if info.isSimscape
+    % Domain-probe each physical port to determine its domain
+    info.physicalPorts = struct('id', {}, 'side', {}, 'index', {}, 'domain', {});
+
+    % Add reference blocks for each domain to probe against
+    domainRefs = {
+        'electrical',       'fl_lib/Electrical/Electrical Elements/Electrical Reference'
+        'translational',    'fl_lib/Mechanical/Translational Elements/Mechanical Translational Reference'
+        'rotational',       'fl_lib/Mechanical/Rotational Elements/Mechanical Rotational Reference'
+        'thermal',          'fl_lib/Thermal/Thermal Elements/Thermal Reference'
+        'hydraulic',        'fl_lib/Hydraulic/Hydraulic Elements/Hydraulic Reference'
+    };
+
+    % Add PS-Simulink converter to test Physical Signal ports
+    psTestPath = [tempMdl '/ps_test'];
+    try
+        add_block('nesl_utility/PS-Simulink Converter', psTestPath);
+        hasPSBlock = true;
+    catch
+        hasPSBlock = false;
+    end
+
+    % Add domain references
+    refPaths = {};
+    refDomains = {};
+    for d = 1:size(domainRefs, 1)
+        refName = sprintf('ref_%s', domainRefs{d, 1});
+        refPath = [tempMdl '/' refName];
+        try
+            add_block(domainRefs{d, 2}, refPath);
+            refPaths{end+1} = refPath; %#ok<AGROW>
+            refDomains{end+1} = domainRefs{d, 1}; %#ok<AGROW>
+        catch
+            % Domain library not available (no license)
+        end
+    end
+
+    % Probe each LConn port
+    for lp = 1:nLConn
+        portId = sprintf('LConn%d', lp);
+        domain = probePortDomain(tempMdl, 'blk', portId, refPaths, refDomains, psTestPath, hasPSBlock);
+        info.physicalPorts(end+1) = struct('id', portId, 'side', 'left', ...
+            'index', lp, 'domain', domain);
+    end
+
+    % Probe each RConn port
+    for rp = 1:nRConn
+        portId = sprintf('RConn%d', rp);
+        domain = probePortDomain(tempMdl, 'blk', portId, refPaths, refDomains, psTestPath, hasPSBlock);
+        info.physicalPorts(end+1) = struct('id', portId, 'side', 'right', ...
+            'index', rp, 'domain', domain);
+    end
+end
+
 % === Dialog parameters (filtered) ===
 dp = get_param(blkPath, 'DialogParameters');
 paramNames = fieldnames(dp);
@@ -157,20 +236,34 @@ close_system(tempMdl, 0);
 
 % === Print summary ===
 fprintf('getBlockInfo: %s\n', library);
-fprintf('  Type: %s | Masked: %s | Ports: %d in, %d out\n', ...
+fprintf('  Type: %s | Masked: %s | Ports: %d in, %d out', ...
     info.blockType, mat2str(info.isMasked), info.ports.numInputs, info.ports.numOutputs);
+if info.isSimscape
+    fprintf(' | Physical: %d LConn, %d RConn', info.ports.numLConn, info.ports.numRConn);
+end
+fprintf('\n');
 if ~isempty(info.description)
     descShort = info.description(1:min(120, end));
     if numel(info.description) > 120, descShort = [descShort '...']; end
     fprintf('  Desc: %s\n', descShort);
 end
-% Port labels
+
+% Physical port domains (Simscape)
+if info.isSimscape && ~isempty(info.physicalPorts)
+    fprintf('  Physical ports:\n');
+    for k = 1:numel(info.physicalPorts)
+        pp = info.physicalPorts(k);
+        fprintf('    %-8s  domain: %s\n', pp.id, pp.domain);
+    end
+end
+
+% Signal port labels
 hasLabels = false;
 for k = 1:numel(info.portLabels.inputs)
     if ~isempty(info.portLabels.inputs{k}), hasLabels = true; break; end
 end
 if hasLabels
-    fprintf('  Port labels:\n');
+    fprintf('  Signal port labels:\n');
     for k = 1:numel(info.portLabels.inputs)
         lbl = info.portLabels.inputs{k};
         if isempty(lbl), lbl = '(signal)'; end
@@ -193,6 +286,47 @@ for k = 1:min(15, numel(info.params))
 end
 if numel(info.params) > 15
     fprintf('    ... +%d more\n', numel(info.params) - 15);
+end
+
+end
+
+%% ===== Local function: Domain probe =====
+function domain = probePortDomain(mdl, blkName, portId, refPaths, refDomains, psTestPath, hasPSBlock)
+%PROBEPORTDOMAIN Determine the physical domain of a Simscape port by trial connection.
+%   Tries connecting the port to each domain reference. Simscape enforces
+%   domain matching at connection time — a successful connection reveals the domain.
+%   Also tests for Physical Signal (PS) ports via PS-Simulink converter.
+
+domain = 'unknown';
+srcPort = sprintf('%s/%s', blkName, portId);
+
+% Try each domain reference
+for d = 1:numel(refPaths)
+    refName = get_param(refPaths{d}, 'Name');
+    dstPort = sprintf('%s/LConn1', refName);
+    try
+        lh = add_line(mdl, srcPort, dstPort);
+        % Success — this port matches this domain
+        delete_line(lh);
+        domain = refDomains{d};
+        return;
+    catch
+        % Domain mismatch — try next
+    end
+end
+
+% Try Physical Signal (PS) — connect to PS-Simulink converter LConn1
+if hasPSBlock
+    psName = get_param(psTestPath, 'Name');
+    dstPort = sprintf('%s/LConn1', psName);
+    try
+        lh = add_line(mdl, srcPort, dstPort);
+        delete_line(lh);
+        domain = 'physical_signal';
+        return;
+    catch
+        % Not a PS port either
+    end
 end
 
 end
