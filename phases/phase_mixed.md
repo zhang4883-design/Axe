@@ -121,6 +121,24 @@ spec.components(i).implementation = struct( ...
     'confidence', 0.9);
 ```
 
+### M2e: Sketch wiring topology (BEFORE building)
+
+**Critical for Simscape components.** Before any component is built, sketch the inter-component signal flow. For each pair of connected components, identify:
+- What signal crosses the boundary?
+- Which direction (A→B, B→A, or bidirectional)?
+- Is it a Simulink signal or a physical conserving connection?
+
+```
+=== Wiring Sketch ===
+<CompA>.<output_name>  →  <CompB>.<input_name>   (signal)
+<CompB>.<output_name>  →  <CompC>.<input_name>   (signal)
+<CompC>.<output_name>  →  <CompA>.<input_name>   (signal)
+```
+
+**Why this must happen at M2, not M5:** odeBuilder components can have ports added after the fact (`materializePorts` replaces Constants with Inports). Simscape components CANNOT — controlled sources and sensors must be in the spec at build time. If you defer wiring decisions to M5, Simscape subsystems will be built as closed circuits with no external interfaces, and composition will fail.
+
+This sketch feeds directly into M3d (Simscape specs must include a Controlled Source for each incoming signal, and a Sensor for each outgoing signal).
+
 ---
 
 ## M3: Normalize (selective)
@@ -162,6 +180,13 @@ ltSpec(i).outputs = {'<output_name>'};
 ### M3d: Prepare Simscape netlists
 
 For each simscapeBuilder component, follow `phase_simscape.md` S1-S2 to produce the spec struct.
+
+**Use the M2e wiring sketch to ensure the spec includes external interfaces:**
+- For each **incoming signal** in the wiring sketch → add a Controlled Source (voltage, current, force, etc.) driven by an Inport + Simulink-PS Converter
+- For each **outgoing signal** in the wiring sketch → add a Sensor + PS-Simulink Converter → Outport
+- The component must still simulate standalone (M4b) — use default constant values at the Inports for isolation testing
+
+Unlike odeBuilder (where `materializePorts` can retrofit interfaces after building), Simscape interfaces must be baked into the spec. A Simscape subsystem built without external ports cannot be opened for composition after the fact.
 
 ---
 
