@@ -1,0 +1,535 @@
+\documentclass[aspectratio=169]{beamer}
+\usetheme{Madrid}
+\usecolortheme{default}
+
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning, calc, decorations.pathreplacing}
+\usepackage{booktabs}
+\usepackage{listings}
+\usepackage{xcolor}
+
+\definecolor{matlabgreen}{rgb}{0.0, 0.5, 0.0}
+\definecolor{matlabblue}{rgb}{0.0, 0.0, 0.7}
+\definecolor{rulecolor}{rgb}{0.1, 0.4, 0.7}
+
+\lstset{
+  language=Matlab,
+  basicstyle=\ttfamily\scriptsize,
+  keywordstyle=\color{matlabblue}\bfseries,
+  commentstyle=\color{matlabgreen},
+  stringstyle=\color{red},
+  frame=single,
+  breaklines=true
+}
+
+\title{Simulink Model Beautifier Design}
+\subtitle{Algorithms + Heuristics for Signal-Flow Diagrams}
+\author{Fu Zhang \\ \small\textit{Simulink User}}
+\date{May 2026}
+
+\begin{document}
+
+\begin{frame}
+\titlepage
+\end{frame}
+
+% ============================================================
+\begin{frame}{What is a Beautiful Simulink Model?}
+
+\begin{quote}
+\textit{``Beauty is not a problem an algorithm alone can solve. It is hard to design a cost function for Simulink layout beauty because a model can score well on measurable metrics --- few crossings, short wires, good alignment, compact bounding box --- and still look \textbf{wrong} to an engineer.}
+
+\vspace{0.3em}
+\textit{That is because beauty in Simulink models is about \textbf{communication}, not just geometry. A simple cost function cannot fully answer the question: `Does this layout communicate the system's physics and intent clearly?'}
+
+\vspace{0.3em}
+\textit{A good layout tells a story: the signal enters here, gets processed through this chain, produces this output, and this feedback path stabilizes it.''}
+\end{quote}
+
+\vspace{0.3em}
+That story has:
+\begin{itemize}
+    \item \textbf{Emphasis} --- the main chain is prominent, auxiliaries are secondary
+    \item \textbf{Semantic grouping} --- ``these three blocks compute drag'' is a visual cluster
+    \item \textbf{Convention} --- engineers expect feedback below, references above, flow left-to-right
+    \item \textbf{Intent} --- an unused port with a Terminator says ``I know this exists and I'm ignoring it deliberately''
+\end{itemize}
+
+\vspace{0.5em}
+\hfill\textit{--- Fu Zhang, Simulink User}
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{Philosophy: Four Layers}
+
+\begin{table}
+\centering
+\begin{tabular}{lll}
+\toprule
+\textbf{Layer} & \textbf{What} & \textbf{Example} \\
+\midrule
+Algorithm & Topological sort, overlap removal & \texttt{arrangeSystem} \\
+Heuristics & Sources near consumers, short branches & Post-processing passes \\
+Rules & Straight lines, comb routing, orthogonal & \texttt{beautifyFlat} \\
+Judgment & Semantic grouping, emphasis & LLM decides \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\vspace{1em}
+\begin{center}
+\textbf{Algorithm} does geometry $\rightarrow$ \textbf{Heuristics} fix patterns $\rightarrow$ \textbf{Rules} enforce conventions $\rightarrow$ \textbf{Judgment} adds meaning
+\end{center}
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{Quality Criteria (Scorecard)}
+
+\begin{table}
+\centering
+\scriptsize
+\begin{tabular}{ll}
+\toprule
+\textbf{Criterion} & \textbf{Description} \\
+\midrule
+Signal flow clarity & Main signals move left-to-right with minimal crossings \\
+Functional grouping & Related blocks are grouped into meaningful regions \\
+Hierarchy quality & Top level shows architecture, details are inside subsystems \\
+Signal naming & Important signals have meaningful names and units \\
+Interface cleanliness & Subsystems have clear inputs and outputs \\
+Line routing & Lines are short, straight, and readable \\
+Use of buses & Large structured signals are bundled cleanly \\
+Use of domain blocks & Appropriate higher-level blocks are used when helpful \\
+Debuggability & Important signals can be inspected easily \\
+Visual consistency & Blocks are aligned, spaced, and annotated consistently \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{The Four Layout Rules}
+
+\begin{block}{Rule 1: Straight lines are always the goal}
+Small Y offsets (5--50px) between connected ports $\rightarrow$ nudge downstream block. \\
+A straight horizontal line is always better than one with a small bend.
+\end{block}
+
+\begin{block}{Rule 2: High-fanout signals use a two-level comb}
+3+ destinations from one port: ONE junction, shared below-rail. \\
+Reduces junction dots and horizontal line count.
+\end{block}
+
+\begin{block}{Rule 3: All line segments must be orthogonal}
+Every segment is perfectly horizontal or vertical. No diagonals. Ever.
+\end{block}
+
+\begin{block}{Rule 4: Sum blocks --- forward signal on middle port}
+Main signal on middle port $\rightarrow$ aligns with outport Y $\rightarrow$ straight through-line. \\
+Auxiliary (negative) inputs arrive from top and bottom.
+\end{block}
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{Rule 1: Straight Lines}
+
+\begin{center}
+\begin{tikzpicture}[scale=0.9, every node/.style={font=\small}]
+    % Before
+    \node[font=\footnotesize\bfseries] at (-2, 1.5) {Before:};
+    \node[draw, minimum width=1.8cm, minimum height=0.8cm] (fs1) at (0,1.5) {ForceSum};
+    \node[draw, minimum width=1.8cm, minimum height=0.8cm] (im1) at (5,1.1) {InvMass};
+    \draw[->, thick] (fs1.east) -- ++(1.0,0) -- ++(0,-0.4) -- (im1.west);
+    \node[red, font=\scriptsize, above] at (2.5, 1.5) {10px vertical jog};
+
+    % After
+    \node[font=\footnotesize\bfseries] at (-2, -0.5) {After:};
+    \node[draw, minimum width=1.8cm, minimum height=0.8cm] (fs2) at (0,-0.5) {ForceSum};
+    \node[draw, minimum width=1.8cm, minimum height=0.8cm] (im2) at (5,-0.5) {InvMass};
+    \draw[->, thick, green!60!black] (fs2.east) -- (im2.west);
+    \node[green!60!black, font=\scriptsize, below] at (2.5, -0.5) {perfectly aligned};
+\end{tikzpicture}
+\end{center}
+
+\vspace{0.5em}
+\textbf{Implementation:} Pass 10 (\texttt{finalAlignForStraightLines}) runs \emph{after} all other passes to catch offsets they introduced. Nudges destination block vertically.
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{Rule 2: Junction Processing}
+
+\begin{center}
+\begin{tikzpicture}[scale=0.75, every node/.style={font=\scriptsize},
+    block/.style={draw, minimum width=1.3cm, minimum height=0.5cm, fill=blue!5}]
+
+    % Source
+    \node[block, fill=orange!15] (src) at (0,0) {VelInteg};
+
+    % Junction
+    \fill[black] (2.2,0) circle (3pt);
+    \node[above=3pt, font=\tiny] at (2.2,0) {junction};
+
+    % Trunk (on-trunk dest)
+    \node[block] (dm) at (5.5,0) {DriveMode};
+    \draw[->, thick] (src.east) -- (2.2,0) -- (dm.west);
+
+    % Above trunk
+    \node[block] (vs) at (6.5,1.8) {vSquared};
+    \draw[->, thick] (2.2,0) -- (2.2,1.8) -- (vs.west);
+
+    % Below rail
+    \draw[thick] (2.2,0) -- (2.2,-1.8);
+    \draw[thick, blue!60] (2.2,-1.8) -- (7,-1.8);
+    \node[below=3pt, blue!60, font=\tiny] at (4.5,-1.8) {shared below-rail};
+
+    % Below-rail dests
+    \node[block] (err) at (5.5,-0.9) {ErrorSum};
+    \draw[->, thick] (5.5,-1.8) -- (5.5,-1.2);
+
+    \node[block] (bemf) at (7.2,-1.8) {BemfGain};
+    \draw[->, thick] (7,-1.8) -- (bemf.west);
+
+    % V2omega below rail
+    \node[block] (v2o) at (5,-3.0) {V2omega};
+    \draw[->, thick] (2.2,-1.8) -- (2.2,-3.0) -- (v2o.west);
+
+    % Labels
+    \draw[decorate, decoration={brace, amplitude=5pt, mirror}] (8.5,2.1) -- (8.5,-0.3)
+        node[midway, right=5pt, font=\tiny] {above/on trunk};
+    \draw[decorate, decoration={brace, amplitude=5pt, mirror}] (8.5,-0.6) -- (8.5,-3.3)
+        node[midway, right=5pt, font=\tiny] {below trunk};
+\end{tikzpicture}
+\end{center}
+
+\vspace{0.3em}
+\textbf{Key:} ONE junction dot. Below-rail Y = Y of farthest-X below-trunk destination.
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{Rule 3: Orthogonal Line Segments}
+
+\begin{columns}
+\begin{column}{0.45\textwidth}
+\centering
+\textbf{Before} (diagonal)
+
+\begin{tikzpicture}[scale=0.8, every node/.style={font=\scriptsize},
+    block/.style={draw, minimum width=1.3cm, minimum height=0.5cm}]
+    \node[block] (src) at (0,0) {Source};
+    \node[block] (dst1) at (4,-2) {Dest A};
+    \node[block] (dst2) at (4,0) {Dest B};
+
+    \fill[black] (1.3,0) circle (2pt);
+    \draw[->, thick] (src.east) -- (1.3,0) -- (dst2.west);
+    \draw[->, thick, red] (1.3,0) -- (dst1.west);
+    \node[red, font=\tiny] at (3.2, -0.5) {diagonal!};
+\end{tikzpicture}
+\end{column}
+
+\begin{column}{0.45\textwidth}
+\centering
+\textbf{After} (orthogonal)
+
+\begin{tikzpicture}[scale=0.8, every node/.style={font=\scriptsize},
+    block/.style={draw, minimum width=1.3cm, minimum height=0.5cm}]
+    \node[block] (src) at (0,0) {Source};
+    \node[block] (dst1) at (4,-2) {Dest A};
+    \node[block] (dst2) at (4,0) {Dest B};
+
+    \fill[black] (1.3,0) circle (2pt);
+    \draw[->, thick, green!60!black] (src.east) -- (1.3,0) -- (dst2.west);
+    \draw[->, thick, green!60!black] (1.3,0) -- (1.3,-2) -- (dst1.west);
+    \node[green!60!black, font=\tiny, left] at (1.3, -1) {vertical};
+    \node[green!60!black, font=\tiny, below] at (2.6, -2) {horizontal};
+\end{tikzpicture}
+\end{column}
+\end{columns}
+
+\vspace{1.5em}
+\textbf{Every} segment is either perfectly horizontal or perfectly vertical.
+
+\vspace{0.5em}
+\textbf{Simulink constraint:} \texttt{set\_param(line, 'Points')} can change routing geometry but the first point of a child segment is \emph{pinned} to the branch point --- must include it as a waypoint.
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{Rule 4: Operator Operation Reordering}
+
+\begin{columns}
+\begin{column}{0.45\textwidth}
+\centering
+\textbf{Before} (\texttt{+--})
+
+\begin{tikzpicture}[scale=0.7, every node/.style={font=\scriptsize},
+    block/.style={draw, minimum width=1.3cm, minimum height=0.5cm}]
+    \node[block] (gear) at (0, 1.2) {Gear2Force};
+    \node[block] (drag) at (0, 0) {DragCoeff};
+    \node[block] (froll) at (0,-1.2) {Froll};
+    \node[draw, circle, minimum size=0.7cm] (sum) at (3.2, 0) {$\Sigma$};
+    \node[block] (inv) at (6.2, 0) {InvMass};
+
+    \draw[->] (gear.east) -- (sum.135);
+    \node[font=\tiny, above] at (1.6, 0.8) {+};
+    \draw[->] (drag.east) -- (sum.west);
+    \node[font=\tiny, above] at (1.6, 0) {--};
+    \draw[->] (froll.east) -- (sum.225);
+    \node[font=\tiny, below] at (1.6, -0.8) {--};
+    \draw[->, red, thick] (sum.east) -- ++(0.5,0) -- ++(0,-0.2) -- (inv.west);
+    \node[red, font=\tiny, below] at (4.7, -0.2) {jog};
+\end{tikzpicture}
+\end{column}
+
+\begin{column}{0.45\textwidth}
+\centering
+\textbf{After} (\texttt{-+-})
+
+\begin{tikzpicture}[scale=0.7, every node/.style={font=\scriptsize},
+    block/.style={draw, minimum width=1.3cm, minimum height=0.5cm}]
+    \node[block] (drag) at (0, 1.2) {DragCoeff};
+    \node[block] (gear) at (0, 0) {Gear2Force};
+    \node[block] (froll) at (0,-1.2) {Froll};
+    \node[draw, circle, minimum size=0.7cm] (sum) at (3.2, 0) {$\Sigma$};
+    \node[block] (inv) at (6.2, 0) {InvMass};
+
+    \draw[->] (drag.east) -- (sum.135);
+    \node[font=\tiny, above] at (1.6, 0.8) {--};
+    \draw[->] (gear.east) -- (sum.west);
+    \node[font=\tiny, above] at (1.6, 0) {+};
+    \draw[->] (froll.east) -- (sum.225);
+    \node[font=\tiny, below] at (1.6, -0.8) {--};
+    \draw[->, green!60!black, thick] (sum.east) -- (inv.west);
+    \node[green!60!black, font=\tiny, above] at (4.7, 0) {straight};
+\end{tikzpicture}
+\end{column}
+\end{columns}
+
+\vspace{1em}
+\centering
+Middle port Y = outport Y $\Rightarrow$ forward signal flows straight through.
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{Architecture: Two Levels}
+
+\begin{center}
+\begin{tikzpicture}[scale=0.8, every node/.style={font=\small},
+    box/.style={draw, rounded corners, minimum width=3.5cm, minimum height=0.7cm, fill=blue!5}]
+
+    \node[box, fill=orange!10] (layout) at (0, 3) {\texttt{layoutSignalFlow}};
+    \node[font=\tiny, right=0.3cm, text width=5.5cm] at (layout.east) {Top-level: position subsystems left-to-right, sources above/below, feedback along bottom rail};
+
+    \node[box, fill=green!10] (beautify) at (0, 1.5) {\texttt{beautifyFlat}};
+    \node[font=\tiny, right=0.3cm, text width=5.5cm] at (beautify.east) {Inside each subsystem: 9 correction passes (block moves, routing, alignment)};
+
+    \node[box, fill=gray!10] (arrange) at (0, 0) {\texttt{arrangeSystem}};
+    \node[font=\tiny, right=0.3cm, text width=5.5cm] at (arrange.east) {Simulink built-in: overlap removal, basic left-to-right flow (fallback for Simscape)};
+
+    \draw[->, thick] (layout) -- (beautify) node[midway, right=0.1cm, font=\tiny] {calls at top level + per subsystem};
+    \draw[->, thick, dashed] (beautify) -- (arrange) node[midway, right=0.1cm, font=\tiny] {Simscape only};
+
+    \draw[->, thick, dashed] (beautify.south west) to[out=-150, in=150]
+        node[left, font=\tiny] {recurse} (beautify.north west);
+\end{tikzpicture}
+\end{center}
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{\texttt{layoutSignalFlow} --- Top-Level Layout}
+
+\textbf{What it does:} Positions subsystems as a horizontal chain following signal flow order.
+
+\vspace{0.5em}
+\begin{enumerate}
+    \item Positions each subsystem left-to-right (60px gap, sized by port count)
+    \item Places source blocks (Constants, Steps) left of the port they feed
+    \item Routes feedback paths along the bottom rail
+    \item Deletes all lines and reconnects with smart autorouting
+    \item Calls \texttt{beautifyFlat} on the top level and each subsystem's internals
+\end{enumerate}
+
+\vspace{0.5em}
+\textbf{LLM provides:}
+\begin{itemize}
+    \item \texttt{subsystemOrder} --- left-to-right chain based on physics
+    \item \texttt{sources} --- which blocks are inputs, where to place them
+\end{itemize}
+
+\vspace{0.5em}
+\textbf{Key:} The LLM makes \emph{semantic} decisions (what is the main signal flow?). The function handles \emph{geometry} (spacing, sizing, routing).
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{Pass Structure (9 Passes)}
+
+\begin{table}
+\centering
+\scriptsize
+\begin{tabular}{clll}
+\toprule
+\textbf{\#} & \textbf{Pass} & \textbf{Rule} & \textbf{What it does} \\
+\midrule
+1 & Operation reorder & Rule 4 & Forward signal $\rightarrow$ middle port \\
+2 & Sources & --- & Nudge Constants/Steps near consumers \\
+3 & Fan-out taps & --- & Position auxiliary taps above/below trunk \\
+4 & Computation & --- & Move Gain/Math near downstream consumer \\
+5 & Terminators & --- & Add Terminators on unused outports \\
+6 & Clean lines & --- & Delete dangling lines \\
+7 & Align (first) & Rule 1 & Nudge pairs to share Y \\
+8 & Reroute + Comb & Rules 2,3 & Smart routing + comb post-process \\
+9 & Final align & Rule 1 & Catch offsets from earlier passes \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\vspace{0.5em}
+\centering
+Order matters: operator reordering $\rightarrow$ block positioning $\rightarrow$ routing $\rightarrow$ final alignment.
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{Implementation: Comb Routing Algorithm}
+
+\begin{enumerate}
+    \item Delete existing line tree
+    \item \texttt{add\_line} with smart autorouting in \textbf{descending X order} (farthest dest first --- creates best tree topology)
+    \item Post-process \texttt{Points} on each segment:
+    \begin{itemize}
+        \item Shift vertical drop from source X to junction X (\texttt{srcX+25})
+        \item Route below-trunk segments via shared rail Y
+        \item Keep branch-point pinned (Simulink constraint)
+        \item Ensure all segments are orthogonal
+    \end{itemize}
+\end{enumerate}
+
+\vspace{0.5em}
+\textbf{Simulink constraint:} \texttt{set\_param(line, 'Points')} changes geometry but \emph{cannot} restructure parent-child relationships in the line tree.
+
+\end{frame}
+
+% ============================================================
+\begin{frame}[fragile]{Implementation: Final Alignment}
+
+\begin{lstlisting}
+% For each single-dest line with small Y offset:
+yOffset = dstPortPos(2) - srcPortPos(2);
+if abs(yOffset) >= 5 && abs(yOffset) <= 50
+    % Skip purely vertical taps (xDist < 5)
+    % Nudge destination block to eliminate offset
+    newPos = dstPos + [0, -yOffset, 0, -yOffset];
+    if ~wouldOverlapAny(newPos, dstBlk, allBlocks, 5)
+        set_param(dstBlk, 'Position', newPos);
+    end
+end
+\end{lstlisting}
+
+\vspace{0.5em}
+\textbf{Why two alignment passes (7 and 10)?}
+\begin{itemize}
+    \item Pass 7 aligns \emph{before} routing (sets up good positions)
+    \item Pass 10 catches offsets \emph{introduced by} routing and other passes
+\end{itemize}
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{Scope and Boundaries}
+
+\begin{columns}
+\begin{column}{0.48\textwidth}
+\textbf{\texttt{beautifyFlat} handles:}
+\begin{itemize}
+    \item Signal-flow internals
+    \item Gains, Sums, Products, Integrators
+    \item Math blocks, Fcn blocks
+    \item Nested subsystems (recurse)
+\end{itemize}
+\end{column}
+
+\begin{column}{0.48\textwidth}
+\textbf{Does NOT handle:}
+\begin{itemize}
+    \item Simscape internals (falls back to \texttt{arrangeSystem})
+    \item Stateflow chart internals
+    \item Top-level subsystem layout (that's \texttt{layoutSignalFlow})
+\end{itemize}
+\end{column}
+\end{columns}
+
+\vspace{1em}
+\textbf{Detection:} If a subsystem contains \texttt{SimscapeBlock} types $\rightarrow$ \texttt{arrangeSystem} only. Otherwise $\rightarrow$ full \texttt{beautifyFlat}.
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{Results: EV Model}
+
+\begin{table}
+\centering
+\begin{tabular}{lcc}
+\toprule
+\textbf{Metric} & \textbf{Before} & \textbf{After} \\
+\midrule
+ForceSum $\rightarrow$ InvMass Y offset & 10px & 0px \\
+VelInteg junction dots & 5 (star) & 1 (comb) \\
+Diagonal line segments & 1+ & 0 \\
+ForceSum sign order & \texttt{+--} & \texttt{-+-} \\
+Forward path straight? & No & Yes \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\vspace{1em}
+\begin{center}
+\texttt{beautifyFlat(mdl, 'Recurse', false, 'Verbose', true)}
+
+\vspace{0.3em}
+\scriptsize
+\texttt{sumReorder 1, moved 1 sources, 2 fanout taps, aligned 1, +1 terminators, routed 16, comb 1, final-align 0}
+\end{center}
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{Design Principles}
+
+\begin{enumerate}
+    \item \textbf{Conservative} --- only move blocks when confident the move improves layout
+    \item \textbf{Incremental} --- each pass is independent and verifiable
+    \item \textbf{Non-destructive} --- never reinvents layout from scratch
+    \item \textbf{Rules from practice} --- learned from manual corrections, not theory
+    \item \textbf{Respect constraints} --- works within Simulink's line tree topology
+\end{enumerate}
+
+\vspace{1em}
+\begin{center}
+\large
+\textit{``The algorithm does geometry; the rules enforce communication.''}
+\end{center}
+
+\end{frame}
+
+% ============================================================
+\begin{frame}{Future Work}
+
+\begin{itemize}
+    \item \textbf{Rule 5?} --- Feedback paths on a distinct rail (bottom of diagram)
+    \item \textbf{Rule 6?} --- Related blocks cluster spatially (semantic grouping)
+    \item \textbf{4+ input Sums} --- Extend Rule 4 beyond 3-input case
+    \item \textbf{Score function} --- Quantify improvement (crossing count, jog count, line length)
+    \item \textbf{Integration with \texttt{layoutSignalFlow}} --- Seamless top-level + internal beautification
+\end{itemize}
+
+\end{frame}
+
+\end{document}
