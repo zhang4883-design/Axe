@@ -1,0 +1,245 @@
+%Contact: Fu Zhang fzhang@mathworks.com
+\NeedsTeXFormat{LaTeX2e}
+\ProvidesPackage{MathWorksLatexSty}[2026/04/07 MathWorks Beamer theme]
+
+% -----------------------------------------------------------------------------
+% Package dependencies
+% -----------------------------------------------------------------------------
+% Core graphics/color support and drawing utilities used by the theme.
+\RequirePackage{graphicx}
+\RequirePackage{xcolor}
+\RequirePackage{tikz}
+
+% Font setup: use Helvetica-like sans serif as the document default.
+\RequirePackage[T1]{fontenc}
+\RequirePackage{helvet}
+\renewcommand{\familydefault}{\sfdefault}
+
+% Optional content styling used by the extracted template additions.
+\RequirePackage{tcolorbox}
+\RequirePackage{listings}
+
+% -----------------------------------------------------------------------------
+% Theme colors
+% -----------------------------------------------------------------------------
+% These include the original MathWorks theme colors plus the extra supporting
+% colors extracted from template.tex. Layout/theme structure is intentionally
+% left unchanged.
+\definecolor{mwblue}{HTML}{0076A8}
+\definecolor{mwdarkblue}{HTML}{004B87}
+\definecolor{mwtitleblue}{HTML}{1B6EA9}
+\definecolor{mworange}{HTML}{D78824}
+\definecolor{mwlightbg}{HTML}{ECF5F8}
+\definecolor{mwgray}{HTML}{CCCCCC}
+\definecolor{mwred}{HTML}{B7302C}
+\definecolor{mwgreen}{HTML}{3A913F}
+
+% Body-slide logo asset. Override this elsewhere if a different body logo is
+% desired without editing the rest of the style file.
+\newcommand{\MWBodyLogoFile}{mathworks_logo_body.png}
+
+% -----------------------------------------------------------------------------
+% Listings / code presentation
+% -----------------------------------------------------------------------------
+% C++ listing style.
+\lstdefinestyle{cpp}{%
+    basicstyle=\ttfamily\scriptsize,
+    keywordstyle=\color{blue}\bfseries,
+    commentstyle=\color{gray}\itshape,
+    stringstyle=\color{mwred},
+    keywords={int,void,const,auto,return,class,public,private,struct,size_t,
+              bool,for,if,else,while,switch,case,default,break,continue,
+              nullptr,static,true,false,enum,namespace,using,template,
+              typename,virtual,override,explicit,inline,constexpr,
+              unsigned,double,float,char,long,short,signed},
+    morekeywords=[2]{EXPECT_EQ,ASSERT_TRUE,EXPECT_TRUE,EXPECT_FALSE,
+                     ASSERT_FALSE,ASSERT_EQ,TEST,TEST_F},
+    keywordstyle=[2]\color{mwdarkblue}\bfseries,
+    morecomment=[l]{//},
+    morecomment=[s]{/*}{*/},
+    morestring=[b]",
+    showstringspaces=false,
+    breaklines=true,
+    tabsize=4,
+    escapechar=|,
+}
+
+% MATLAB listing style.
+\lstdefinestyle{matlab}{%
+    basicstyle=\ttfamily\scriptsize,
+    keywordstyle=\color{blue}\bfseries,
+    commentstyle=\color{mwgreen}\itshape,
+    stringstyle=\color{mwred},
+    keywords={function,end,if,else,elseif,for,while,switch,case,otherwise,
+              try,catch,return,break,continue,true,false,global,persistent,
+              classdef,properties,methods,events,enumeration,arguments},
+    morekeywords=[2]{zeros,ones,eye,size,length,numel,disp,fprintf,sprintf,
+                     error,warning,nargin,nargout,varargin,varargout,
+                     plot,figure,hold,xlabel,ylabel,title,legend,grid,
+                     linspace,logspace,reshape,repmat,cat,cell,struct},
+    keywordstyle=[2]\color{mwdarkblue}\bfseries,
+    morecomment=[l]{\%},
+    morestring=[b]',
+    morestring=[b]",
+    showstringspaces=false,
+    breaklines=true,
+    tabsize=4,
+    escapechar=|,
+}
+
+% Reusable box styles for source code or terminal-style output.
+\tcbset{%
+    codebox/.style={%
+        colback=mwlightbg,
+        colframe=mwblue,
+        boxrule=0.5pt,
+        arc=2pt,
+        left=4pt,
+        right=4pt,
+        top=2pt,
+        bottom=2pt,
+        fontupper=\ttfamily\small
+    },
+    terminal/.style={%
+        colback=black!90,
+        colframe=black!70,
+        coltext=green!70!white,
+        boxrule=1pt,
+        arc=4pt,
+        left=6pt,
+        right=6pt,
+        top=4pt,
+        bottom=4pt,
+        fontupper=\ttfamily\footnotesize
+    }
+}
+
+% -----------------------------------------------------------------------------
+% Base beamer setup
+% -----------------------------------------------------------------------------
+% Keep the standard beamer theme backbone, then apply MathWorks-specific visual
+% customization through colors, fonts, and templates below.
+\usetheme{default}
+\usecolortheme{default}
+\setbeamertemplate{navigation symbols}{}
+
+% Align body text left margin with the frame title (xshift=0.82cm).
+\setbeamersize{text margin left=0.82cm, text margin right=0.82cm}
+
+% Beamer colors extracted from template.tex where they do not alter the overall
+% theme structure or slide geometry.
+\setbeamercolor{background canvas}{bg=white}
+\setbeamercolor{normal text}{fg=black}
+\setbeamercolor{frametitle}{fg=mwblue,bg=white}
+\setbeamercolor{title}{fg=mwdarkblue}
+\setbeamercolor{subtitle}{fg=black}
+\setbeamercolor{author}{fg=black}
+\setbeamercolor{date}{fg=black}
+\setbeamercolor{itemize item}{fg=mwblue}
+\setbeamercolor{itemize subitem}{fg=mwblue}
+
+% -----------------------------------------------------------------------------
+% Typography and list spacing
+% -----------------------------------------------------------------------------
+% Preserve the existing sizing/layout choices from MathWorksLatexSty.
+\setbeamerfont{frametitle}{series=\mdseries,size=\fontsize{14}{17}\selectfont}
+\setbeamerfont{itemize/enumerate body}{size=\fontsize{11}{13}\selectfont}
+\setbeamerfont{itemize/enumerate subbody}{size=\fontsize{10}{12}\selectfont}
+\setbeamerfont{itemize/enumerate subsubbody}{size=\fontsize{9}{11}\selectfont}
+\setbeamerfont{normal text}{size=\fontsize{11}{13}\selectfont}
+
+% Custom MathWorks-style bullets.
+\setbeamertemplate{itemize item}{\raise0.20ex\hbox{\tikz\fill[mwblue] (0,0) rectangle (0.11cm,0.11cm);}}
+\setbeamertemplate{itemize subitem}{\raise0.40ex\hbox{\tikz\draw[mwblue,line width=0.6pt] (0,0) -- (0.20cm,0);}}
+\setbeamertemplate{itemize subsubitem}{\raise0.20ex\hbox{\tikz\fill[mwblue] (0,0) rectangle (0.09cm,0.09cm);}}
+
+% Left margins for nested list levels.
+\setlength{\leftmargini}{1.25em}
+\setlength{\leftmarginii}{1.60em}
+\setlength{\leftmarginiii}{1.85em}
+
+% Tighten itemized lists slightly for slide-friendly spacing.
+\makeatletter
+\def\@listi{%
+  \leftmargin\leftmargini
+  \topsep  0pt
+  \parsep  0pt
+  \itemsep 0.06em}
+\makeatother
+
+% -----------------------------------------------------------------------------
+% Title page template
+% -----------------------------------------------------------------------------
+% Full-page background title slide with positioned title, author/date, logo,
+% and copyright notice.
+\defbeamertemplate*{title page}{mathworks}[1][]
+{
+    \begin{tikzpicture}[remember picture,overlay]
+        \node[anchor=south west,inner sep=0pt] at (current page.south west)
+            {\includegraphics[width=\paperwidth,height=\paperheight]{mathworks_title_bg.jpg}};
+        \node[anchor=south east,text=white,font=\fontsize{5.0}{6.0}\selectfont] at ([xshift=-0.35cm,yshift=0.18cm]current page.south east)
+            {\textcopyright~2026 The MathWorks, Inc.};
+        \node[anchor=north west,text=mwtitleblue,font=\fontsize{14}{17}\selectfont] at ([xshift=0.092\paperwidth,yshift=-0.158\paperheight]current page.north west)
+            {\inserttitle};
+        \node[anchor=north west,text=black,font=\fontsize{8}{10}\selectfont] at ([xshift=0.092\paperwidth,yshift=-0.483\paperheight]current page.north west)
+            {\insertauthor};
+        \node[anchor=north west,text=black,font=\fontsize{8}{10}\selectfont] at ([xshift=0.092\paperwidth,yshift=-0.526\paperheight]current page.north west)
+            {\insertdate};
+        \node[anchor=north east,inner sep=0pt] at ([xshift=-0.30cm,yshift=-0.23cm]current page.north east)
+            {\includegraphics[height=0.42cm]{mathworks_logo.png}};
+    \end{tikzpicture}
+    \vspace*{-1.50cm}
+}
+
+% -----------------------------------------------------------------------------
+% Frame title template
+% -----------------------------------------------------------------------------
+% Body-slide header with the MathWorks L-shaped rule, right-aligned wordmark,
+% and positioned frame title.
+\setbeamertemplate{frametitle}
+{
+    \begin{tikzpicture}[remember picture,overlay]
+        % L-shaped rule
+        \draw[mwblue,line width=0.5pt]
+            ([xshift=0.50cm,yshift=-0.028\paperheight]current page.north west) --
+            ([xshift=-2.40cm,yshift=-0.028\paperheight]current page.north east);
+        \draw[mwblue,line width=0.5pt]
+            ([xshift=0.50cm,yshift=-0.028\paperheight]current page.north west) --
+            ([xshift=0.50cm,yshift=-0.060\paperheight]current page.north west);
+
+        % Blue logo with a small gap from the horizontal rule.
+        \node[anchor=center,inner sep=0pt] at ([xshift=-1.08cm,yshift=-0.028\paperheight]current page.north east)
+            {\includegraphics[height=0.46cm]{\MWBodyLogoFile}};
+
+        % Frame title text.
+        \node[anchor=north west,text=mwtitleblue,font=\fontsize{13}{16}\selectfont] at ([xshift=0.82cm,yshift=-0.055\paperheight]current page.north west)
+            {\insertframetitle};
+    \end{tikzpicture}
+    \vspace*{-0.65cm}
+}
+
+% -----------------------------------------------------------------------------
+% Footline template
+% -----------------------------------------------------------------------------
+% Minimal page number at the bottom-right corner.
+\setbeamertemplate{footline}
+{
+    \begin{tikzpicture}[remember picture,overlay]
+        \node[anchor=south east,text=mwdarkblue,font=\fontsize{7}{9}\selectfont] at ([xshift=-0.30cm,yshift=0.10cm]current page.south east)
+            {\insertframenumber};
+    \end{tikzpicture}
+}
+
+% -----------------------------------------------------------------------------
+% Convenience macro
+% -----------------------------------------------------------------------------
+% Use \mathworkstitleframe to insert the custom title page cleanly.
+\newcommand{\mathworkstitleframe}{%
+{
+\setbeamertemplate{title page}[mathworks]
+\begin{frame}[plain]
+\titlepage
+\end{frame}
+}
+}
+

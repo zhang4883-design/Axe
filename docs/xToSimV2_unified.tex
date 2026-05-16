@@ -1,0 +1,939 @@
+\documentclass[aspectratio=169]{beamer}
+\usepackage{MathWorksLatexSty}
+\usetikzlibrary{positioning, arrows.meta, fit, calc, shapes.geometric}
+\usepackage{booktabs}
+\usepackage{graphicx}
+
+% Add spacing below frame titles to prevent content crowding
+\addtobeamertemplate{frametitle}{}{\vspace*{0.7cm}}
+
+\title{xToSim: From Idea to Validated Simulink Model}
+\author{Fu Zhang}
+\date{\today}
+
+\begin{document}
+
+\mathworkstitleframe
+
+% ============================================================
+\begin{frame}{The Gap}
+\begin{columns}[T]
+\column{0.45\textwidth}
+\textbf{Users have:}
+\begin{itemize}
+    \item Papers with equations
+    \item System descriptions (``build an EV'')
+    \item Block diagrams and sketches
+    \item Parameter tables and data
+\end{itemize}
+
+\vspace{0.3em}
+\textbf{Manual model building is:}
+\begin{itemize}
+    \item Time-consuming (days to weeks)
+    \item Error-prone (sign, units, wiring)
+    \item Hard to validate systematically
+\end{itemize}
+
+\column{0.5\textwidth}
+\begin{center}
+\begin{tikzpicture}[scale=0.9, every node/.style={transform shape},
+    box/.style={rectangle, draw=mwblue, thick, rounded corners=2pt,
+                minimum width=2.4cm, minimum height=0.6cm, font=\small,
+                align=center, fill=mwblue!5},
+    outputbox/.style={rectangle, draw=mwgreen!80!black, thick,
+                rounded corners=2pt, minimum width=2.4cm,
+                minimum height=0.6cm, font=\small, align=center,
+                fill=mwgreen!10}
+]
+\node[box] (pdf) at (0, 2.1) {PDF / Paper};
+\node[box] (desc) at (0, 1.2) {System description};
+\node[box] (img) at (0, 0.3) {Sketch / diagram};
+
+\node[font=\large\bfseries, text=mwred] (gap) at (2.6, 1.2) {Gap};
+
+\node[outputbox] (mdl) at (4.8, 1.2) {Simulink Model\\[-2pt]{\scriptsize validated, runnable}};
+
+\draw[-{Stealth}, thick, mwgray] (pdf.east) -- (gap);
+\draw[-{Stealth}, thick, mwgray] (desc.east) -- (gap);
+\draw[-{Stealth}, thick, mwgray] (img.east) -- (gap);
+\draw[-{Stealth}, thick, mwgray, dashed] (gap.east) -- (mdl.west);
+\end{tikzpicture}
+\end{center}
+
+\vspace{0.2em}
+{\small
+\textbf{A typical 6-state system:} 2--4 hours manual\\[2pt]
+\textbf{Pure LLM (add\_block):} 50\%+ wiring failure}
+\end{columns}
+\end{frame}
+
+% ============================================================
+\begin{frame}[fragile]{The User Experience: One Command}
+\begin{center}
+\begin{tcolorbox}[terminal, width=12.5cm]
+\texttt{\$ claude}\\[2pt]
+\texttt{> /xToSim Build an EV powertrain model: battery, inverter,}\\
+\texttt{~~PMSM motor, single-speed gearbox, vehicle longitudinal.}\\[5pt]
+\texttt{Deriving from first principles...}\\
+\texttt{Identified 5 components across 3 domains}\\[3pt]
+\texttt{Battery~~~~~~-> simscapeBuilder~~(electrical network)}\\
+\texttt{Inverter~~~~-> blocksetBuilder~~(3-phase bridge)}\\
+\texttt{PMSM Motor~~-> odeBuilder~~~~~~~(dq-frame ODEs)}\\
+\texttt{Gearbox~~~~~-> lookupTableBuilder (efficiency map)}\\
+\texttt{Vehicle~~~~~-> odeBuilder~~~~~~~(longitudinal dynamics)}\\[3pt]
+\texttt{Building components...~~~~~~{[5/5 OK]}}\\
+\texttt{Composing multi-domain model {[OK]}}\\
+\texttt{Validation: steady-state~~~{[PASS]}}\\[3pt]
+\texttt{Model saved: ev\_powertrain.slx}
+\end{tcolorbox}
+\end{center}
+\end{frame}
+
+% ============================================================
+\begin{frame}{The Core Insight: Separate Intelligence from Precision}
+\begin{center}
+\begin{tikzpicture}[
+    box/.style={rectangle, draw=mwblue, thick, fill=mwblue!10,
+                minimum width=4cm, minimum height=1.6cm, font=\small\bfseries,
+                rounded corners=3pt, align=center},
+    arrow/.style={thick, -{Stealth[length=3mm]}}
+]
+
+\node[box] (llm) at (0, 0) {LLM};
+\node[below=2mm of llm, font=\scriptsize, align=center] {Reads, reasons, decides\\orchestrates, debugs};
+
+\node[box, draw=mworange, fill=mworange!10] (builder) at (7, 0) {Builders};
+\node[below=2mm of builder, font=\scriptsize, align=center] {Execute deterministically\\build correct models fast};
+
+\draw[arrow, mwblue] ([yshift=3mm]llm.east) -- node[above, font=\scriptsize] {spec + parameters} ([yshift=3mm]builder.west);
+\draw[arrow, mworange] ([yshift=-3mm]builder.west) -- node[below, font=\scriptsize] {model + metadata} ([yshift=-3mm]llm.east);
+
+\node[below=2cm of llm, font=\scriptsize, text=mwdarkblue, align=center] {Engineering judgment\\Pattern recognition\\Error diagnosis};
+\node[below=2cm of builder, font=\scriptsize, text=mworange!80!black, align=center] {Pratt parser (LaTeX $\to$ blocks)\\Topology wiring\\Port contracts};
+
+\end{tikzpicture}
+\end{center}
+
+\vspace{0.3em}
+\begin{center}
+\textbf{Result:} More consistent output, fewer iterations to correct results.\\[3pt]
+{\small LLM almost never calls \texttt{add\_block}/\texttt{add\_line} directly. Same spec $\to$ same model.}
+\end{center}
+\end{frame}
+
+% ============================================================
+\begin{frame}{The Builders: 7 Deterministic Engines}
+{\scriptsize
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{Builder} & \textbf{Input} & \textbf{Output} & \textbf{Domain} \\
+\midrule
+\textcolor{mwdarkblue}{\textbf{odeBuilder}} & LaTeX equations & Simulink (Pratt parser) & Continuous dynamics \\[2pt]
+\textcolor{mwdarkblue}{\textbf{odeBuilder\_cps}} & Mode-switching ODEs & Stateflow + subsystems & Hybrid / switched \\[2pt]
+\textcolor{mworange}{\textbf{simscapeBuilder}} & Physical topology & Simscape network & Electrical, mech, thermal \\[2pt]
+\textcolor{mwgreen}{\textbf{blocksetBuilder}} & Recognized pattern & Library block & Standard components \\[2pt]
+\textcolor{mwgreen}{\textbf{lookupTableBuilder}} & Data tables/curves & n-D Lookup Table & Empirical data \\[2pt]
+\textcolor{mwred}{\textbf{stateflowBuilder}} & State machine spec & Stateflow chart & Logic, sequencing \\[2pt]
+\textcolor{mwred}{\textbf{simeventsBuilder}} & Queue/server spec & SimEvents model & Discrete events \\
+\bottomrule
+\end{tabular}
+}
+
+\vspace{0.3em}
+\textbf{Key property:} Same input $\to$ same output. Every time. No randomness.\\[2pt]
+Each builder returns: \textbf{working model} + \textbf{metadata} + \textbf{port contract interface}
+
+\vspace{0.2em}
+{\small
+\textbf{Why builders matter:} Blocks, lines, ports, layout all handled inside the builder.\\
+LLM almost never calls \texttt{add\_block}/\texttt{add\_line} directly $\to$ \textbf{consistent results, minimal iteration.}
+}
+\end{frame}
+
+% ============================================================
+\begin{frame}[fragile]{The Structured Spec (JSON IR)}
+\vspace{2mm}
+\begin{columns}[T]
+\column{0.40\textwidth}
+\textbf{LLM produces this IR:}
+\begin{itemize}
+    \item Components + builder assignment
+    \item Equations per component
+    \item Parameters with values
+    \item Wiring between components
+    \item Validation targets
+\end{itemize}
+
+\vspace{0.1em}
+{\scriptsize The IR \textbf{decouples reading from building}. Any source (PDF, description, sketch) produces the same struct.}
+
+\column{0.57\textwidth}
+\begin{tcolorbox}[codebox]
+\begin{lstlisting}[style=matlab, basicstyle=\ttfamily\tiny]
+{
+ "model_id": "ev_powertrain",
+ "components": [
+  {"name": "Battery",
+   "builder": "simscapeBuilder",
+   "spec": {"topology": "R_int + OCV"}},
+  {"name": "Inverter",
+   "builder": "blocksetBuilder",
+   "spec": {"library": "ee/.../Inverter"}},
+  {"name": "PMSM",
+   "builder": "odeBuilder",
+   "equations": [
+    "\\dot{id}=(Vd-Rs*id+we*Lq*iq)/Ld",
+    "\\dot{iq}=(Vq-Rs*iq-we*Ld*id)/Lq",
+    "\\dot{wm}=(1.5*p*psi_f*iq-TL)/J"
+   ]},
+  {"name": "Vehicle",
+   "builder": "odeBuilder",
+   "equations": ["\\dot{v}=(Ft-Fd-Fr)/m"]}
+ ],
+ "wiring": [
+  {"from":"Battery/V","to":"Inverter/Vdc"},
+  {"from":"PMSM/Tm","to":"Vehicle/Ft"}
+ ]
+}
+\end{lstlisting}
+\end{tcolorbox}
+\end{columns}
+\end{frame}
+
+% ============================================================
+\begin{frame}[fragile]{V2 Workflow: Not a Linear Pipeline}
+\begin{center}
+\begin{tikzpicture}[
+    decision/.style={diamond, draw=mwdarkblue, thick, fill=mwblue!10,
+                     minimum width=1.2cm, minimum height=0.8cm,
+                     font=\scriptsize\bfseries, align=center, inner sep=1pt},
+    pathbox/.style={rectangle, draw=#1, thick, rounded corners=3pt,
+                    minimum width=3.0cm, minimum height=1.3cm,
+                    font=\scriptsize, fill=#1!8, align=center},
+    startbox/.style={rectangle, draw=mwblue, thick, rounded corners=3pt,
+                     minimum width=2.8cm, minimum height=0.55cm,
+                     font=\scriptsize\bfseries, fill=mwblue!10, align=center},
+    arrow/.style={thick, -{Stealth[length=2mm]}, mwgray}
+]
+
+% Entry
+\node[startbox] (intake) at (0, 2.8) {A: INTAKE (PDF / description / spec)};
+\node[startbox] (plan) at (0, 1.9) {B: PLAN (classify, assign builders)};
+
+% Decision
+\node[decision] (dec) at (0, 0.6) {LLM\\decides\\path};
+
+% Three paths
+\node[pathbox=mwblue] (td) at (-4.5, -1.3) {\textbf{Top-Down}\\[1pt]Single odeBuilder call\\createHierarchy partitions};
+
+\node[pathbox=mworange] (bu) at (0, -1.3) {\textbf{Bottom-Up}\\[1pt]executePlan dispatches\\composeModel wires};
+
+\node[pathbox=mwgreen] (cps) at (4.5, -1.3) {\textbf{CPS / Hybrid}\\[1pt]odeBuilder\_cps builds\\Stateflow + mode ODEs};
+
+% Converge
+\node[startbox, draw=mwred, fill=mwred!8] (val) at (0, -3.1) {E: VALIDATE + F: DELIVER};
+
+\draw[arrow] (intake) -- (plan);
+\draw[arrow] (plan) -- (dec);
+\draw[arrow] (dec) -| node[above left, font=\tiny] {single domain} (td);
+\draw[arrow] (dec) -- node[right, font=\tiny] {multi-domain} (bu);
+\draw[arrow] (dec) -| node[above right, font=\tiny] {mode switching} (cps);
+\draw[arrow] (td.south) |- (val);
+\draw[arrow] (bu) -- (val);
+\draw[arrow] (cps.south) |- (val);
+
+\end{tikzpicture}
+\end{center}
+\end{frame}
+
+% ============================================================
+\begin{frame}{Top-Down: One Builder, Then Partition}
+\begin{center}
+\begin{tikzpicture}[
+    sec/.style={rectangle, draw=mwblue, thick, rounded corners=3pt,
+                minimum width=2.2cm, minimum height=0.65cm,
+                font=\scriptsize\bfseries, fill=mwblue!8, align=center},
+    bigbox/.style={rectangle, draw=mworange, thick, rounded corners=3pt,
+                   minimum width=8cm, minimum height=0.6cm,
+                   font=\scriptsize\bfseries, fill=mworange!5, align=center},
+    hier/.style={rectangle, draw=mwgreen!80!black, thick, rounded corners=3pt,
+                 minimum width=8cm, minimum height=0.6cm,
+                 font=\scriptsize\bfseries, fill=mwgreen!8, align=center},
+    arrow/.style={thick, -{Stealth[length=2mm]}, mwgray}
+]
+
+\node[sec] (s1) at (-3.5, 2.0) {Section 1\\Propulsion};
+\node[font=\tiny, text=mwgreen!70!black, below=0mm of s1] {$\checkmark$ verified};
+
+\node[sec] (s2) at (0, 2.0) {Section 2\\Steering};
+\node[font=\tiny, text=mwgreen!70!black, below=0mm of s2] {$\checkmark$ verified};
+
+\node[sec] (s3) at (3.5, 2.0) {Section 3\\Kinematics};
+\node[font=\tiny, text=mwgreen!70!black, below=0mm of s3] {$\checkmark$ verified};
+
+\node[bigbox] (flat) at (0, 0.3) {odeBuilder: all equations in one call, shared variables auto-wired};
+
+\node[hier] (h) at (0, -0.8) {createHierarchy: partition flat model into subsystems};
+
+\draw[arrow] (s1.south) -- ++(0,-0.35) -| ([xshift=-2cm]flat.north);
+\draw[arrow] (s2.south) -- ++(0,-0.35) -- (flat.north);
+\draw[arrow] (s3.south) -- ++(0,-0.35) -| ([xshift=2cm]flat.north);
+\draw[arrow] (flat) -- (h);
+
+\end{tikzpicture}
+\end{center}
+
+\vspace{0.3em}
+\begin{columns}[T]
+\column{0.48\textwidth}
+\textbf{When:} Coupled ODEs in one domain\\[2pt]
+{\scriptsize Ship dynamics, quadrotor, induction motor}
+
+\column{0.48\textwidth}
+\textbf{Why flat first:}\\[2pt]
+{\scriptsize Shared variables auto-connect. No port bugs. Validated ground truth.}
+\end{columns}
+\end{frame}
+
+% ============================================================
+\begin{frame}[fragile]{Bottom-Up: executePlan Dispatches Each Builder}
+\begin{center}
+\begin{tikzpicture}[
+    plan/.style={rectangle, draw=mwdarkblue, very thick, rounded corners=3pt,
+                 minimum width=11.5cm, minimum height=0.55cm,
+                 font=\scriptsize\bfseries, fill=mwdarkblue!8, align=center},
+    comp/.style={rectangle, draw=#1, thick, rounded corners=2pt,
+                 minimum width=1.9cm, minimum height=0.85cm,
+                 font=\tiny\bfseries, fill=#1!10, align=center},
+    compose/.style={rectangle, draw=mworange, very thick, rounded corners=3pt,
+                    minimum width=11.5cm, minimum height=0.55cm,
+                    font=\scriptsize\bfseries, fill=mworange!8, align=center},
+    arrow/.style={thick, -{Stealth[length=2mm]}, mwgray}
+]
+
+% Planner
+\node[plan] (planner) at (0, 2.3) {executePlan: reads spec.json, dispatches each component to its builder};
+
+% Components
+\node[comp=mwblue] (c1) at (-4.8, 0.9) {Battery\\{\tiny simscapeBuilder}};
+\node[comp=mwgreen!80!black] (c2) at (-2.4, 0.9) {Inverter\\{\tiny blocksetBuilder}};
+\node[comp=mworange] (c3) at (0, 0.9) {PMSM\\{\tiny odeBuilder}};
+\node[comp=mwgreen!80!black] (c4) at (2.4, 0.9) {Gearbox\\{\tiny lookupTableBuilder}};
+\node[comp=mwblue] (c5) at (4.8, 0.9) {Vehicle\\{\tiny odeBuilder}};
+
+% Compose
+\node[compose] (comp) at (0, -0.4) {composeModel: wires via port contracts, inserts domain converters};
+
+% Arrows from planner
+\foreach \i in {1,...,5} { \draw[arrow] (planner.south) -- ++(0,-0.1) -| (c\i.north); }
+
+% Arrows to composer
+\foreach \i in {1,...,5} { \draw[arrow] (c\i.south) -- ++(0,-0.1) -| (comp.north); }
+
+\end{tikzpicture}
+\end{center}
+
+\vspace{0.2em}
+\begin{columns}[T]
+\column{0.48\textwidth}
+\textbf{When:} Multiple physical domains\\[2pt]
+{\scriptsize EV powertrain, robot arm, hybrid vehicle}
+
+\column{0.48\textwidth}
+\textbf{Key:} Each builder returns \texttt{meta.interface}\\[2pt]
+{\scriptsize composeModel connects signal + physical ports}
+\end{columns}
+\end{frame}
+
+% ============================================================
+\begin{frame}<1-7>{EV Drivetrain: Step-by-Step Build (Actual Model)}
+\begin{center}
+\begin{tikzpicture}[remember picture]
+    % The actual model screenshot
+    \node[inner sep=0] (model) {\includegraphics[width=\linewidth]{ev_drivetrain_img1.png}};
+
+    % Highlight boxes — tight around each component
+    % Image at \linewidth (~14.3cm wide, ~2.9cm tall), center at (0,0)
+    % x range: -7.15 to +7.15, y range: -1.45 to +1.45
+
+    % Step 1: DriveMode
+    \onslide<1->{
+        \draw[mwred, very thick, rounded corners=2pt]
+            (-5.0, -0.15) rectangle (-3.5, 1.05);
+        \node[font=\tiny\bfseries, text=mwred, fill=white, inner sep=1pt]
+            at (-4.25, -0.3) {1: stateflowBuilder};
+    }
+
+    % Step 2: ErrorSum + SpeedPID — move up, increase height
+    \onslide<2->{
+        \draw[mwgreen!80!black, very thick, rounded corners=2pt]
+            (-2.55, -0.05) rectangle (-1.15, 0.55);
+        \node[font=\tiny\bfseries, text=mwgreen!70!black, fill=white, inner sep=1pt]
+            at (-1.85, -0.2) {2: blocksetBuilder};
+    }
+
+    % Step 3: MotorCircuit — move up, increase height
+    \onslide<3->{
+        \draw[mwblue, very thick, rounded corners=2pt]
+            (-0.85, -0.45) rectangle (0.85, 0.6);
+        \node[font=\tiny\bfseries, text=mwblue, fill=white, inner sep=1pt]
+            at (0.0, -0.6) {3: simscapeBuilder};
+    }
+
+    % Step 4: MotorEfficiency LUT — move down
+    \onslide<4->{
+        \draw[mworange, very thick, rounded corners=2pt]
+            (1.0, -1.45) rectangle (2.95, -0.55);
+        \node[font=\tiny\bfseries, text=mworange, fill=white, inner sep=1pt]
+            at (1.97, -0.38) {4: lookupTableBuilder};
+    }
+
+    % Step 5: odeBuilder (vehicle) — the whole model including Froll top-right
+    \onslide<5->{
+        \draw[mwdarkblue, very thick, rounded corners=4pt]
+            (-6.9, -1.35) rectangle (7.15, 1.55);
+        \node[font=\tiny\bfseries, text=mwdarkblue, fill=white, inner sep=1pt,
+              anchor=south] at (0, 1.55) {5: odeBuilder (vehicle dynamics)};
+    }
+
+    % Step 6: Feedback paths (BemfGain + V2omega)
+    \onslide<6->{
+        \draw[mwgray, very thick, rounded corners=2pt, dashed]
+            (-4.9, -1.2) rectangle (-2.3, -0.55);
+        \node[font=\tiny\bfseries, text=mwgray!70!black, fill=white, inner sep=1pt]
+            at (-3.6, -1.35) {6: feedback (v$\to$EMF, v$\to$PID)};
+    }
+
+    % Step 7: composeModel wires everything
+    \onslide<7>{
+        \draw[mworange, line width=1.5pt, rounded corners=5pt]
+            (-7.1, -1.45) rectangle (7.15, 1.5);
+    }
+
+\end{tikzpicture}
+\end{center}
+
+\vspace{-3mm}
+\onslide<1>{\centering\scriptsize \textbf{Step 1:} \texttt{stateflowBuilder} --- DriveMode FSM outputs \texttt{v\_ref} setpoint based on drive cycle state}
+\onslide<2>{\centering\scriptsize \textbf{Step 2:} \texttt{blocksetBuilder} --- SpeedPID discrete controller (P=50, I=10, D=5 at 1\,kHz), computes \texttt{V\_cmd}}
+\onslide<3>{\centering\scriptsize \textbf{Step 3:} \texttt{simscapeBuilder} --- DC motor circuit (R$_a$, L$_a$, back-EMF). Simscape $\leftrightarrow$ Simulink converters auto-inserted}
+\onslide<4>{\centering\scriptsize \textbf{Step 4:} \texttt{lookupTableBuilder} --- MotorEfficiency 1-D LUT maps $\omega \to \eta$ (6 breakpoints, linear interp, clip extrap)}
+\onslide<5>{\centering\scriptsize \textbf{Step 5:} \texttt{odeBuilder} --- Vehicle longitudinal: $\dot{v} = (F_\mathrm{drive} - C_d v^2 - F_\mathrm{roll}) / m$. Integrator + force summation}
+\onslide<6>{\centering\scriptsize \textbf{Step 6:} Feedback closes the loop: velocity $\to$ BemfGain $\to$ V\_emf (motor back-EMF) and $\to$ v\_actual (PID error)}
+\onslide<7>{\centering\scriptsize \textbf{Step 7:} \texttt{composeModel(interfaces, wiring, 'ev\_drivetrain')} --- all 5 builders, one \texttt{sim()} call, \textbf{5/5 tests PASS}}
+\end{frame}
+
+% ============================================================
+\begin{frame}{Inside the Simscape Motor (Built by simscapeBuilder)}
+\vspace{2mm}
+\begin{center}
+\includegraphics[width=0.75\linewidth]{ev_drivetrain_img2.png}
+\end{center}
+
+\vspace{-2mm}
+{\scriptsize
+\begin{columns}[T]
+\column{0.48\textwidth}
+\textbf{Physical network topology:}
+\begin{itemize}
+    \item \texttt{Vcmd\_src}: controlled voltage source
+    \item \texttt{Ra}, \texttt{La}: armature R-L series
+    \item \texttt{Isensor}: current measurement
+    \item \texttt{BackEMF\_src}: speed-dependent back-EMF
+\end{itemize}
+
+\column{0.48\textwidth}
+\textbf{Auto-generated by simscapeBuilder:}
+\begin{itemize}
+    \item SL2PS / PS2SL converters at boundaries
+    \item Solver configuration block
+    \item Electrical reference (ground nodes)
+    \item Connection labels for node wiring
+\end{itemize}
+\end{columns}
+}
+\end{frame}
+
+% ============================================================
+\begin{frame}[fragile]{odeBuilder: LaTeX $\to$ Simulink via Pratt Parser}
+\begin{columns}[T]
+\column{0.44\textwidth}
+\begin{tcolorbox}[codebox]
+\begin{lstlisting}[style=matlab, basicstyle=\ttfamily\scriptsize]
+eqStr = ['"\dot{x} = v" ' ...
+  '"\dot{v} = (F-b*v)/m" ' ...
+  '"y = x"'];
+
+[c, m, cellEq] = odeBuilder( ...
+  eqStr, 'mass_spring', ...
+  'Params', struct('m',2,'b',0.5),...
+  'IC', struct('x',0,'v',0));
+\end{lstlisting}
+\end{tcolorbox}
+
+\vspace{0.2em}
+{\scriptsize \textbf{How:} Pratt parser $\to$ AST $\to$ block graph.\\
+$\dot{x}\to$Integrator, $*\to$Product, $+\to$Sum.\\
+Wires from AST edges. Writes InitFcn.}
+
+\column{0.52\textwidth}
+\begin{tcolorbox}[codebox]
+\begin{lstlisting}[style=matlab, basicstyle=\ttfamily\scriptsize]
+% odeBuilder_cps: hybrid systems
+modes(1).name = 'Stick';
+modes(1).equations = ...
+  '"\dot{v}=(F-k*x)/m"';
+modes(2).name = 'Slip';
+modes(2).equations = ...
+  '"\dot{v}=(F-mu*N*sign(v))/m"';
+
+trans(1) = struct('from','Stick',...
+  'to','Slip', ...
+  'guard','abs(F) > mu_s*N');
+
+[mdl] = odeBuilder_cps(modes, ...
+  trans, 'clutch');
+\end{lstlisting}
+\end{tcolorbox}
+
+\vspace{0.2em}
+{\scriptsize \textbf{How:} Builds Stateflow chart + per-mode subsystems. Each mode is a separate odeBuilder call.}
+\end{columns}
+\end{frame}
+
+% ============================================================
+\begin{frame}[fragile]{simscapeBuilder: Physical Networks}
+\begin{columns}[T]
+\column{0.48\textwidth}
+\begin{tcolorbox}[codebox]
+\begin{lstlisting}[style=matlab, basicstyle=\ttfamily\tiny]
+spec.domain = 'electrical';
+spec.components(1) = struct( ...
+  'name','Ra', ...
+  'library','fl_lib/.../Resistor',...
+  'parameters',struct('R','2.5'),...
+  'nodes',{{'in','mid'}});
+spec.components(2) = struct( ...
+  'name','La', ...
+  'library','fl_lib/.../Inductor',...
+  'parameters',struct('l','5e-3'),...
+  'nodes',{{'mid','out'}});
+spec.references(1) = struct( ...
+  'domain','electrical', ...
+  'node','gnd');
+
+[mdl, meta] = simscapeBuilder( ...
+  spec, 'dc_motor');
+\end{lstlisting}
+\end{tcolorbox}
+
+\column{0.48\textwidth}
+\textbf{How it works:}
+\begin{enumerate}
+    \item Adds each component from library
+    \item Uses \textbf{Local RAG} to probe port domains
+    \item Connects nodes via connection labels
+    \item Adds solver config + references
+    \item Inserts sensors/sources for I/O
+\end{enumerate}
+
+\vspace{0.2em}
+{\scriptsize \textbf{Domains:} Electrical, mechanical (trans/rot), thermal, hydraulic, magnetic.\\[3pt]
+\textbf{Key:} Topology IS the model. Bidirectional energy flow handled natively by Simscape.}
+\end{columns}
+\end{frame}
+
+% ============================================================
+\begin{frame}[fragile]{blocksetBuilder + lookupTableBuilder + stateflowBuilder}
+\begin{columns}[T]
+\column{0.32\textwidth}
+{\scriptsize\textbf{blocksetBuilder}}\\[-2pt]
+{\tiny Standard library components}
+\begin{tcolorbox}[codebox]
+\begin{lstlisting}[style=matlab, basicstyle=\ttfamily\tiny]
+spec.name = 'PID';
+spec.library = ...
+ 'simulink/Discrete/...
+  Discrete PID Controller';
+spec.parameters = struct(...
+  'P','50','I','10',...
+  'D','5','N','100');
+
+[blk, meta] = ...
+  blocksetBuilder( ...
+    spec, mdl);
+\end{lstlisting}
+\end{tcolorbox}
+{\tiny Uses \texttt{findBlock} + \texttt{getBlockInfo} to discover and validate.}
+
+\column{0.32\textwidth}
+{\scriptsize\textbf{lookupTableBuilder}}\\[-2pt]
+{\tiny Empirical data / maps}
+\begin{tcolorbox}[codebox]
+\begin{lstlisting}[style=matlab, basicstyle=\ttfamily\tiny]
+spec.name = 'EffMap';
+spec.breakpoints = ...
+  {[0 50 100 150 200]};
+spec.tableData = ...
+  [.6 .85 .9 .85 .75];
+spec.interpMethod = ...
+  'Linear';
+spec.extrapMethod = ...
+  'Clip';
+
+[blk, meta] = ...
+  lookupTableBuilder( ...
+    spec, mdl);
+\end{lstlisting}
+\end{tcolorbox}
+{\tiny Supports 1-D, 2-D, n-D tables. Pre-extrapolation check.}
+
+\column{0.32\textwidth}
+{\scriptsize\textbf{stateflowBuilder}}\\[-2pt]
+{\tiny Logic / sequencing}
+\begin{tcolorbox}[codebox]
+\begin{lstlisting}[style=matlab, basicstyle=\ttfamily\tiny]
+spec.states(1) = struct(...
+  'name','Idle', ...
+  'entry','ref=0;');
+spec.states(2) = struct(...
+  'name','Run', ...
+  'entry','ref=1;');
+spec.transitions(1) = ...
+  struct('from','Idle',...
+  'to','Run', ...
+  'guard','start==1');
+
+[mdl, meta] = ...
+  stateflowBuilder( ...
+    spec, 'fsm');
+\end{lstlisting}
+\end{tcolorbox}
+{\tiny Creates Stateflow chart with states, transitions, I/O ports.}
+\end{columns}
+\end{frame}
+
+% ============================================================
+\begin{frame}{Why an LLM? What Builders Cannot Do}
+\begin{columns}[T]
+\column{0.48\textwidth}
+\textbf{\textcolor{mwdarkblue}{Visual Understanding}}
+\begin{itemize}
+    \item Read equations from PDF pages
+    \item Interpret block diagrams and figures
+    \item Compare sim plots to paper figures
+\end{itemize}
+
+\vspace{0.3em}
+\textbf{\textcolor{mworange}{Domain Reasoning}}
+\begin{itemize}
+    \item Resolve ambiguous notation
+    \item Classify: ``this is a PID controller''
+    \item Decide subsystem boundaries
+    \item Full sign convention analysis
+\end{itemize}
+
+\column{0.48\textwidth}
+\textbf{\textcolor{mwgreen!80!black}{Cross-Referencing}}
+\begin{itemize}
+    \item Read companion code alongside paper
+    \item Resolve text vs.\ equation conflicts
+    \item Trust code over garbled OCR
+\end{itemize}
+
+\vspace{0.3em}
+\textbf{\textcolor{mwred}{Engineering Decisions}}
+\begin{itemize}
+    \item Choose top-down vs.\ bottom-up
+    \item Select builder per component
+    \item Diagnose failed validation tests
+    \item Derive equations from first principles
+\end{itemize}
+\end{columns}
+
+\vspace{0.4em}
+\begin{center}
+{\small Not a parser --- it \textbf{understands} physics and reasons about what should happen.}
+\end{center}
+\end{frame}
+
+% ============================================================
+\begin{frame}{Local RAG: Probing Instead of Memorizing}
+\begin{columns}[T]
+\column{0.44\textwidth}
+\textbf{Problem:}
+\begin{itemize}
+    \item Simscape: 500+ blocks, 6 domains
+    \item Port layouts are version-dependent
+    \item LLM training data is stale
+\end{itemize}
+
+\vspace{0.3em}
+\textbf{Traditional:}\\
+{\small Memorize port layouts $\to$ hallucination\\
+$\to$ wrong wiring $\to$ 10 debug iterations}
+
+\column{0.52\textwidth}
+\textbf{Our approach: Query live MATLAB}
+
+\begin{tikzpicture}[
+    ragstep/.style={rectangle, draw=mwblue, thick, rounded corners=2pt,
+                 fill=mwblue!5, minimum width=4.3cm, minimum height=0.5cm,
+                 font=\scriptsize, align=left},
+    arrow/.style={thick, -{Stealth[length=2mm]}, mwblue}
+]
+\node[ragstep] (s1) at (0, 1.8) {1. Add block to temp model};
+\node[ragstep] (s2) at (0, 0.9) {2. Try \texttt{add\_line} to domain refs};
+\node[ragstep] (s3) at (0, 0.0) {3. Success = port is that domain};
+\node[ragstep, draw=mwgreen, fill=mwgreen!5] (s4) at (0, -0.9) {4. Return \texttt{info.physicalPorts}};
+
+\draw[arrow] (s1) -- (s2);
+\draw[arrow] (s2) -- (s3);
+\draw[arrow] (s3) -- (s4);
+\end{tikzpicture}
+\end{columns}
+
+\vspace{0.3em}
+{\small \textbf{Version-proof. Zero maintenance.} Key for correct connection. Also: SimEvents statistics ports, block discovery, license detection.}
+\end{frame}
+
+% ============================================================
+\begin{frame}[fragile]{Port Contracts: The Composition Interface}
+\begin{center}
+\begin{tikzpicture}[
+    comp/.style={rectangle, draw=mwblue, thick, rounded corners=3pt,
+                 minimum width=2.8cm, minimum height=1.5cm, align=center,
+                 font=\small\bfseries, fill=#1},
+    port/.style={rectangle, draw=mwgray, fill=white, minimum width=1.3cm,
+                 minimum height=0.22cm, font=\tiny, align=center},
+    arrow/.style={thick, -{Stealth[length=2mm]}, mwdarkblue}
+]
+
+\node[comp=mworange!10] (A) at (0, 0) {PMSM Motor};
+\node[font=\tiny, below=0mm of A.south] {\textit{odeBuilder}};
+\node[port, anchor=east] (Ao1) at ([xshift=2mm, yshift=4mm]A.east) {Tm};
+\node[port, anchor=east] (Ao2) at ([xshift=2mm, yshift=-4mm]A.east) {wm};
+\node[port, anchor=west] (Ai1) at ([xshift=-2mm]A.west) {Vdq};
+
+\node[comp=mwgreen!10] (B) at (7, 0) {Vehicle};
+\node[font=\tiny, below=0mm of B.south] {\textit{odeBuilder}};
+\node[port, anchor=west] (Bi1) at ([xshift=-2mm, yshift=4mm]B.west) {Ft};
+\node[port, anchor=east] (Bo1) at ([xshift=2mm]B.east) {v};
+
+\node[comp=mwblue!10] (C) at (-5, 0) {Battery};
+\node[font=\tiny, below=0mm of C.south] {\textit{simscapeBuilder}};
+\node[port, anchor=east] (Co1) at ([xshift=2mm]C.east) {V\_out};
+
+\draw[arrow] (Ao1.east) -- ++(0.3,0) |- (Bi1.west);
+\draw[arrow] (Co1.east) -- ++(0.3,0) |- (Ai1.west);
+
+% Converter annotation
+\node[font=\tiny, text=mwred, above=6mm of Ai1] {PS$\to$Simulink};
+
+\end{tikzpicture}
+\end{center}
+
+\vspace{0.4em}
+{\small
+\begin{itemize}
+    \item Every builder returns \texttt{meta.interface} --- standardized struct
+    \item \texttt{composeModel} auto-detects signal vs.\ physical connections
+    \item Inserts PS-Simulink converters at domain boundaries automatically
+    \item LLM defines wiring plan; helpers execute deterministically
+\end{itemize}
+}
+\end{frame}
+
+% ============================================================
+\begin{frame}[fragile]{System Architecture}
+\begin{center}
+\begin{tikzpicture}[
+    layer/.style={rectangle, draw=#1, very thick, rounded corners=4pt,
+                  minimum width=9cm, minimum height=0.75cm, font=\small\bfseries,
+                  fill=#1!5, align=center},
+    sublayer/.style={rectangle, draw=#1, thick, rounded corners=3pt,
+                    minimum width=3.6cm, minimum height=0.7cm, font=\small,
+                    fill=#1!8, align=center},
+    arrow/.style={thick, -{Stealth[length=2.5mm]}, mwgray}
+]
+
+\node[layer=mwblue] (user) at (0, 3.2) {User: \texttt{/xToSim paper.pdf} ~or~ \texttt{``build an EV model''}};
+\node[layer=mwdarkblue] (claude) at (0, 2.0) {Claude Code --- LLM reads / derives, plans, selects builders};
+
+\node[sublayer=mworange] (skill) at (-2.3, 0.6) {\textbf{xToSim Skill}\\[-1pt]{\scriptsize pipeline + templates}};
+\node[sublayer=mwtitleblue] (mcp) at (2.3, 0.6) {\textbf{MATLAB MCP}\\[-1pt]{\scriptsize evaluate\_matlab\_code}};
+
+\node[sublayer=mwred] (str) at (-2.3, -0.7) {\textbf{7 Builders}\\[-1pt]{\scriptsize spec $\to$ model}};
+\node[sublayer=mwgreen!80!black] (sim) at (2.3, -0.7) {\textbf{Simulink / Simscape}\\[-1pt]{\scriptsize simulation engine}};
+
+\node[layer=mwgray] (outl) at (0, -2.0) {\textbf{Output:} .slx + report + scripts + validation plots};
+
+\draw[arrow] (user) -- (claude);
+\draw[arrow] (claude) -- (skill);
+\draw[arrow] (claude) -- (mcp);
+\draw[arrow] (skill) -- (str);
+\draw[arrow] (mcp) -- (sim);
+\draw[arrow] (str) -- (sim);
+\draw[arrow] (str.south) -- ++(0,-0.3) -| ([xshift=-2cm]outl.north);
+\draw[arrow] (sim.south) -- ++(0,-0.3) -| ([xshift=2cm]outl.north);
+
+\end{tikzpicture}
+\end{center}
+\end{frame}
+
+% ============================================================
+\begin{frame}{Evolution: V1 $\to$ V2}
+{\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Dimension} & \textbf{V1 (Apr 2026)} & \textbf{V2 (May 2026)} \\
+\midrule
+Core builder & odeBuilder only & 7 specialized builders \\[2pt]
+Composition & Top-down only & Top-down + bottom-up \\[2pt]
+Domains & Simulink only & + Simscape, Stateflow, SimEvents \\[2pt]
+Knowledge & LLM training data (stale) & Local RAG (live, authoritative) \\[2pt]
+Post-build fixes & Manual (Constant=1, pow) & Built into builders \\[2pt]
+Pipeline & One linear path & LLM-selected variant \\[2pt]
+Interface & Implicit (shared variables) & Explicit port contracts \\[2pt]
+Input modes & PDF/paper only & PDF + derivation + user spec \\
+\bottomrule
+\end{tabular}
+}
+
+\vspace{0.6em}
+\textbf{What stayed:} LLM reads / builder executes. Flat-first. Phase gates. Sign analysis.\\[2pt]
+\textbf{What changed:} One builder $\to$ many. One path $\to$ many. Static $\to$ live knowledge.
+\end{frame}
+
+% ============================================================
+\begin{frame}{Results}
+{\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{Metric} & \textbf{Manual / raw LLM} & \textbf{xToSim V2} \\
+\midrule
+6-state ODE model & 2--4 hours & 3--5 minutes \\[3pt]
+Wiring success (first attempt) & $\sim$50\% & $>$95\% \\[3pt]
+Port hallucination rate & High & Zero (Local RAG) \\[3pt]
+Multi-builder composition & Not attempted & Automated \\[3pt]
+Deterministic reproduction & No & Yes \\[3pt]
+Validation coverage & Manual spot checks & 3+ automated tests \\
+\bottomrule
+\end{tabular}
+}
+
+\vspace{0.6em}
+\textbf{Tested on 7 systems:}\\
+{\small Ship dynamics, EV powertrain, induction motor, robot arm, power converters, quadrotor, loudspeaker.}
+
+\vspace{0.3em}
+\textbf{Integration test:} 6 builders composing one robot arm model\\
+{\small (odeBuilder + simscapeBuilder + blocksetBuilder + lookupTableBuilder + stateflowBuilder + simeventsBuilder)}
+\end{frame}
+
+% ============================================================
+\begin{frame}{Impact and Value}
+\begin{columns}[T]
+\column{0.48\textwidth}
+\textbf{\textcolor{mwdarkblue}{For Researchers}}
+\begin{itemize}
+    \item Paper to runnable model in \textbf{minutes}
+    \item Systematic validation against paper
+    \item Reproducible: IR captures every decision
+\end{itemize}
+
+\vspace{0.4em}
+\textbf{\textcolor{mworange}{For Engineers}}
+\begin{itemize}
+    \item Rapid prototyping from literature
+    \item ``Build me an X'' --- derive from scratch
+    \item Production-mode: standard components
+\end{itemize}
+
+\column{0.48\textwidth}
+\textbf{\textcolor{mwgreen!80!black}{For MathWorks}}
+\begin{itemize}
+    \item Showcase for AI + Simulink integration
+    \item Drives Simulink adoption in academia
+    \item Demonstrates MCP + Claude Code value
+    \item Extensible builder architecture
+\end{itemize}
+
+\vspace{0.4em}
+{\small
+\begin{tabular}{@{}ll@{}}
+\textbf{Phases} & 12 (fully automated) \\
+\textbf{Builders} & 7 (pluggable) \\
+\textbf{Verification} & 4 levels \\
+\textbf{Artifacts} & 6+ files per model \\
+\end{tabular}
+}
+\end{columns}
+\end{frame}
+
+% ============================================================
+\begin{frame}{Future Directions}
+\vspace{2mm}
+\begin{columns}[T]
+\column{0.48\textwidth}
+\textbf{\textcolor{mwdarkblue}{Smarter Agent}}
+\begin{itemize}
+    \item Self-healing: auto-diagnose and fix failed builds
+    \item Multi-paper composition into one system
+    \item Controller synthesis from performance specs
+\end{itemize}
+
+\vspace{0.2em}
+\textbf{\textcolor{mworange}{More Builders}}
+\begin{itemize}
+    \item \texttt{ssBuilder}: state-space / transfer functions
+    \item \texttt{lfBuilder}: linear SISO from Bode data
+    \item \texttt{fmuBuilder}: import FMU/FMI co-sim
+\end{itemize}
+
+\column{0.48\textwidth}
+\textbf{\textcolor{mwgreen!80!black}{Product Integration}}
+\begin{itemize}
+    \item MATLAB Online / MATLAB Web App
+    \item Simulink Design Verifier (formal checks)
+    \item Requirements Toolbox traceability
+    \item Auto-generate test harnesses
+\end{itemize}
+
+\vspace{0.2em}
+\textbf{\textcolor{mwred}{Scale}}
+\begin{itemize}
+    \item Validated paper model library (benchmarks)
+    \item Builder SDK: let users write new builders
+    \item Enterprise: team-shared model catalogs
+\end{itemize}
+\end{columns}
+\end{frame}
+
+% ============================================================
+\begin{frame}{Summary}
+\begin{center}
+\begin{tikzpicture}[
+    box/.style={rectangle, draw=mwblue, very thick, rounded corners=5pt,
+                minimum width=10cm, minimum height=0.8cm, align=center,
+                font=\normalsize, fill=mwblue!5}
+]
+\node[box] (b1) at (0, 2.2) {LLM = engineering brain (reads, derives, decides)};
+\node[box, draw=mworange, fill=mworange!5] (b2) at (0, 0.9) {7 Builders = deterministic hands (fast, correct, reproducible)};
+\node[box, draw=mwgreen, fill=mwgreen!5] (b3) at (0, -0.4) {Local RAG = live knowledge (version-proof, authoritative)};
+\end{tikzpicture}
+\end{center}
+
+\vspace{0.6em}
+\begin{center}
+{\large \texttt{idea} $\to$ structured spec $\to$ builders $\to$ model $\to$ validated deliverable}
+\end{center}
+
+\vspace{0.4em}
+\begin{center}
+\textbf{One command. Any source. Production-quality Simulink model.}
+\end{center}
+\end{frame}
+
+\end{document}

@@ -1,6 +1,6 @@
 # Mixed-Builder Pipeline: Multi-Builder Model Construction
 
-**When to use:** The system has components that naturally map to different builders — e.g., the vehicle body uses odeBuilder (custom equations), the tire uses blocksetBuilder (built-in block), the engine uses lookupTableBuilder (torque map), and the drivetrain uses simscapeBuilder (physical network).
+**When to use:** The system has components that naturally map to different builders — e.g., custom ODEs for one part, a physical network for another, data-driven lookup tables for a third, and standard library blocks for a fourth.
 
 **Key difference from other pipelines:** No single builder owns the whole model. Each subsystem is built by the most appropriate builder, then a top-level composer wires them together.
 
@@ -38,7 +38,7 @@ No changes from standard Phase 1-3. Read `phase_01_03.md`.
 
 For each equation group or subsystem identified in the source, determine:
 1. What physical component does it represent?
-2. Is it a standard engineering component (tire, motor, battery, suspension, etc.)?
+2. Is it a standard engineering component with a validated library block?
 3. What is the source of truth — equations, data tables, or block diagrams?
 
 ### M2b: Classify each component
@@ -90,20 +90,19 @@ odeBuilder (default fallback)
 
 ```
 === Component Classification ===
-| Component          | Builder           | Reason                                    |
-|--------------------|-------------------|-------------------------------------------|
-| Vehicle body       | odeBuilder        | Custom 3-DOF equations from paper         |
-| Tire (front/rear)  | blocksetBuilder   | Pacejka model, VDynBlks has Magic Formula |
-| Engine             | lookupTableBuilder| Torque map provided as data table         |
-| Drivetrain         | simscapeBuilder   | Gear train, bidirectional torque flow      |
-| Brake hydraulics   | simscapeBuilder   | Pressure-flow network                     |
-| ABS controller     | odeBuilder_cps    | Mode switching logic                      |
+| Component    | Builder            | Reason                              |
+|--------------|--------------------|-------------------------------------|
+| <CompA>      | odeBuilder         | Custom nonlinear ODEs from paper    |
+| <CompB>      | blocksetBuilder    | Standard block exists in library    |
+| <CompC>      | lookupTableBuilder | Data table provided                 |
+| <CompD>      | simscapeBuilder    | Physical network, bidirectional     |
+| ...          | ...                | ...                                 |
 
 Change any? (or confirm to proceed)
 ```
 
 The user can override any assignment. Common overrides:
-- "Use equations for the tire" → switch to odeBuilder
+- "Use equations for X" → switch from blocksetBuilder to odeBuilder
 - "Use Simscape for everything" → switch all to simscapeBuilder
 - "Keep it simple" → odeBuilder for all
 
@@ -113,13 +112,12 @@ For each component, record:
 
 ```matlab
 spec.components(i).implementation = struct( ...
-    'builder', 'blocksetBuilder', ...           % which builder
-    'reason', 'Pacejka Magic Formula tire, validated block available', ...
-    'source_equations', {{'Fy = D*sin(C*atan(B*alpha - E*(B*alpha - atan(B*alpha))))'}}, ...
-    'recognized_model', 'Pacejka Magic Formula', ...
-    'parameter_mapping', struct('B','stiffness_factor', 'C','shape_factor', ...
-                                'D','peak_value', 'E','curvature_factor'), ...
-    'alternative', 'odeBuilder with MATLAB Function block', ...
+    'builder', '<builder_name>', ...
+    'reason', '<why this builder was chosen>', ...
+    'source_equations', {{'<relevant equations from paper>'}}, ...
+    'recognized_model', '<name if recognized, empty otherwise>', ...
+    'parameter_mapping', struct('<paper_name>','<builder_param_name>', ...), ...
+    'alternative', '<what else could work>', ...
     'confidence', 0.9);
 ```
 
@@ -143,22 +141,22 @@ Standard Phase 4-5 normalization for each odeBuilder component. Read `phase_04_0
 
 For each blocksetBuilder component:
 ```matlab
-blkSpec(i).name = 'FrontTire';
-blkSpec(i).library = 'vdynblks/Tires/Magic Formula Tire';
-blkSpec(i).parameters = struct('B',10.5, 'C',1.3, 'D',4500, 'E',-0.5);
-blkSpec(i).inputs = {'slip_angle', 'normal_load', 'friction_coeff'};
-blkSpec(i).outputs = {'Fy', 'Mz'};
+blkSpec(i).name = '<ComponentName>';
+blkSpec(i).library = '<full/library/path>';       % from findBlock()
+blkSpec(i).parameters = struct('<param1>',val1, '<param2>',val2, ...);
+blkSpec(i).inputs = {'<input1>', '<input2>', ...};
+blkSpec(i).outputs = {'<output1>', '<output2>'};
 ```
 
 ### M3c: Prepare lookup table data
 
 For each lookupTableBuilder component:
 ```matlab
-ltSpec(i).name = 'EngineMap';
-ltSpec(i).breakpoints = {rpm_vector, throttle_vector};
-ltSpec(i).table_data = torque_matrix;
-ltSpec(i).inputs = {'engine_rpm', 'throttle'};
-ltSpec(i).outputs = {'engine_torque'};
+ltSpec(i).name = '<ComponentName>';
+ltSpec(i).breakpoints = {bp1_vector, bp2_vector};  % one per dimension
+ltSpec(i).tableData = data_matrix;                  % n-D array
+ltSpec(i).inputs = {'<bp1_name>', '<bp2_name>'};
+ltSpec(i).outputs = {'<output_name>'};
 ```
 
 ### M3d: Prepare Simscape netlists
@@ -176,11 +174,11 @@ Build each component independently using its assigned builder. Components are bu
 Build in dependency order where possible. Independent components build in parallel.
 
 ```matlab
-% Each builder produces a standalone model
-[mdl_body, meta_body] = odeBuilder(bodyEqs, 'VehicleBody', 'Params', bodyParams, 'IC', bodyICs);
-[mdl_tire, meta_tire] = blocksetBuilder(tireSpec, 'FrontTire');
-[mdl_engine, meta_engine] = lookupTableBuilder(engineSpec, 'EngineMap');
-[mdl_drivetrain, meta_drivetrain] = simscapeBuilder(driveSpec, 'Drivetrain');
+% Each builder produces a standalone model + metadata
+[mdl_A, meta_A] = odeBuilder(eqsA, 'CompA', 'Params', paramsA, 'IC', icsA);
+[mdl_B, meta_B] = blocksetBuilder(blkSpecB, 'CompB');
+[mdl_C, meta_C] = lookupTableBuilder(ltSpecC, 'CompC');
+[mdl_D, meta_D] = simscapeBuilder(specD, 'CompD');
 ```
 
 ### M4b: Verify each component in isolation
@@ -198,15 +196,38 @@ Each component exposes:
 - **Inputs:** named inports with expected signal names, units, and ranges
 - **Outputs:** named outports with signal names, units, and ranges
 
-Port contracts are the interface specification for composition:
+Port contracts are the interface specification for composition. Use `buildInterface()`:
 
 ```matlab
-contract(i).name = 'VehicleBody';
-contract(i).inputs = struct('name',{'Fx_tire','Fy_tire','Mz_tire'}, ...
-    'unit',{'N','N','N*m'}, 'source',{'FrontTire','FrontTire','FrontTire'});
-contract(i).outputs = struct('name',{'vx','vy','r','slip_angle'}, ...
-    'unit',{'m/s','m/s','rad/s','rad'}, 'dest',{'FrontTire','FrontTire','FrontTire','FrontTire'});
+ports.inputs = struct('name',{'<iface_name1>','<iface_name2>'}, ...
+    'type',{'signal','signal'}, 'unit',{'<unit1>','<unit2>'}, ...
+    'port_index',{1,2}, 'domain',{'',''}, 'port_id',{'',''}, ...
+    'internal_name',{'<builder_block_name1>','<builder_block_name2>'});
+ports.outputs = struct('name',{'<iface_name1>','<iface_name2>'}, ...
+    'type',{'signal','signal'}, ...
+    'unit',{'<unit1>','<unit2>'}, 'port_index',{1,2}, ...
+    'domain',{'',''}, 'port_id',{'',''}, ...
+    'internal_name',{'<integrator_name1>',''});  % '' = same as .name
+iface = buildInterface('<CompName>', '<builder>', mdl, ports);
 ```
+
+**What IS an interface port (include in `buildInterface`):**
+- Signals that flow between components at runtime (forces, velocities, torques, currents, states)
+- External command/reference inputs from outside the system
+- Measured outputs needed by other components for feedback
+
+**What is NOT an interface port (do NOT include):**
+- Parameters set once at initialization (mass, resistance, gain, drag coefficient, etc.)
+- Constants that never change during simulation
+- Internal states not needed by any other component
+
+Parameters stay as Constant blocks inside each component, driven by InitFcn. Making them into interface ports creates 10+ Inports per subsystem, most dangling unconnected at the top level. **Target: 2-5 interface ports per component** for physical signals only.
+
+**`internal_name` is critical:** When the LLM-chosen interface name differs from the builder's internal block name, set `internal_name` so `materializePorts` can find the correct block to replace/tap:
+- **odeBuilder inputs:** `internal_name` = the Constant block name (odeBuilder names Constants after LaTeX variable names)
+- **odeBuilder outputs:** `internal_name` = the Integrator block name (odeBuilder appends `1` to state names)
+- **blocksetBuilder:** `internal_name` = the SubSystem block name inside the model (e.g., the library block's name)
+- **If interface name matches the internal name:** leave `internal_name` empty (`''`)
 
 ---
 
@@ -214,40 +235,52 @@ contract(i).outputs = struct('name',{'vx','vy','r','slip_angle'}, ...
 
 **This is NOT `createHierarchy`.** `createHierarchy` reorganizes a flat odeBuilder model into subsystems. Here we compose independently-built components into a new top-level model.
 
-### M5a: Create top-level model
+### M5a: Use composeModel (preferred)
 
 ```matlab
-topModel = 'full_vehicle';
+% Collect interfaces from all components
+interfaces = [meta_A.interface, meta_B.interface, meta_C.interface, meta_D.interface];
+
+% Define wiring plan (LLM decides based on physics)
+wiring(1) = struct('from_component','CompA', 'from_port','<out_name>', ...
+    'to_component','CompB', 'to_port','<in_name>', 'type','signal');
+wiring(2) = struct('from_component','CompB', 'from_port','<out_name>', ...
+    'to_component','CompA', 'to_port','<in_name>', 'type','signal');
+% ... one entry per inter-component connection
+
+% Compose — handles signal routing, domain converters, solver config
+[topMdl, composeMeta] = composeModel(interfaces, wiring, 'system_name', ...
+    'TopInputs', {struct('name','<ext_input>','component','CompA','port','<port>')}, ...
+    'TopOutputs', {struct('name','<ext_output>','component','CompA','port','<port>')});
+```
+
+### M5b: Manual composition (fallback)
+
+If `composeModel` doesn't cover a special case, compose manually:
+
+```matlab
+topModel = '<system_name>';
 new_system(topModel);
 open_system(topModel);
-```
 
-### M5b: Copy each component as a subsystem
-
-```matlab
-% For each component model:
+% Copy each component as a subsystem
 add_block('built-in/SubSystem', [topModel '/' compName]);
 Simulink.BlockDiagram.copyContentsToSubSystem(mdl_i, [topModel '/' compName]);
-```
 
-### M5c: Wire subsystems together
-
-Use port contracts to wire outputs to inputs:
-
-```matlab
-% For each connection in the contract:
+% Wire subsystems together using port contracts
 add_line(topModel, [srcSubsys '/' srcPort], [dstSubsys '/' dstPort], 'autorouting', 'smart');
 ```
 
-**Algebraic loop handling:** If subsystem A's output feeds B's input, and B's output feeds A's input in the same timestep, insert a unit delay or Algebraic Constraint block at the loop boundary. Use `insertAlgebraicConstraints` where applicable.
+### M5c: Cross-domain boundaries
 
-### M5d: Add cross-subsystem signals
+When connecting signal-flow (odeBuilder) to physical (simscapeBuilder) subsystems, `composeModel` auto-inserts converters:
+- **Signal → Physical:** Simulink-PS Converter
+- **Physical → Signal:** PS-Simulink Converter
+- **Physical → Physical (same domain):** Direct conserving connection
 
-Some signals needed for composition don't exist as outports yet. Add them:
-- Inports replacing Constant blocks (cross-subsystem inputs)
-- Outports for states needed by other subsystems
-- Gain blocks for unit conversion between subsystems
-- Mux/Demux for vector signals
+### M5d: Algebraic loop handling
+
+If subsystem A's output feeds B's input, and B's output feeds A's input in the same timestep, insert a unit delay or Algebraic Constraint block at the loop boundary. Use `insertAlgebraicConstraints` where applicable.
 
 ### M5e: Add sources and sinks
 
@@ -312,12 +345,11 @@ Standard validation and packaging. Read `phase_10.md` and `phase_12.md`.
 
 ## When TO Use Mixed-Builder Pipeline
 
-- **Full vehicle models** (body dynamics + tire blocks + engine maps + drivetrain)
-- **Mechatronic systems** (controller equations + motor Simscape + mechanical linkage)
-- **Power systems** (grid Simscape + custom generator equations + lookup-table loads)
-- **Any system where components naturally span multiple modeling paradigms**
-- **Large models (10+ subsystems)** where different fidelity levels coexist
-- **Production models** that mix validated blocks with custom research components
+- Systems where components naturally span multiple modeling paradigms
+- Models mixing validated library blocks with custom research equations
+- Systems with empirical data (maps, curves) alongside differential equations
+- Mechatronic/multi-physics systems crossing domain boundaries
+- Large models (10+ subsystems) where different fidelity levels coexist
 
 ---
 
@@ -327,17 +359,17 @@ Standard validation and packaging. Read `phase_10.md` and `phase_12.md`.
 
 Subsystems exchange Simulink signals (forces, velocities, angles, etc.):
 ```
-odeBuilder subsystem ←→ blocksetBuilder subsystem ←→ lookupTableBuilder subsystem
+odeBuilder subsystem <-> blocksetBuilder subsystem <-> lookupTableBuilder subsystem
      (via Inport/Outport signal connections)
 ```
 
-All subsystems live in the same Simulink model, connected by signal lines. This is the default pattern for vehicle dynamics, robotics, aerospace.
+All subsystems live in the same Simulink model, connected by signal lines.
 
 ### Pattern 2: Physical Network Composition
 
 Some subsystems connect via Simscape conserving ports:
 ```
-simscapeBuilder subsystem ←→ simscapeBuilder subsystem
+simscapeBuilder subsystem <-> simscapeBuilder subsystem
      (via physical connection lines — across/through variables)
 ```
 
@@ -347,7 +379,7 @@ Simscape subsystems connect to signal-flow subsystems via **PS-Simulink** and **
 
 Mix of signal-flow and physical network:
 ```
-odeBuilder (controller) → Simulink-PS → simscapeBuilder (plant) → PS-Simulink → odeBuilder (observer)
+odeBuilder (controller) -> Simulink-PS -> simscapeBuilder (plant) -> PS-Simulink -> odeBuilder (observer)
 ```
 
 The boundary between signal-flow and physical-network domains requires explicit converter blocks.
@@ -356,13 +388,6 @@ The boundary between signal-flow and physical-network domains requires explicit 
 
 ## Role of createHierarchy in Mixed Pipeline
 
-`createHierarchy` is used **within** a single odeBuilder component to organize its internal structure:
+`createHierarchy` is used **within** a single odeBuilder component to organize its internal structure when that component has many states (e.g., 12+ DOF). It groups blocks into named subsystems INSIDE the component.
 
-```
-M4: odeBuilder builds flat "VehicleBody" model (12 states)
-    → createHierarchy groups into: PositionDynamics, VelocityDynamics, AngularDynamics
-    → This is INTERNAL to the VehicleBody subsystem
-    → The composed top-level model sees "VehicleBody" as one subsystem
-```
-
-It is NOT used for top-level composition of heterogeneous subsystems. That's composeModel's job.
+It is NOT used for top-level composition of heterogeneous subsystems. That's `composeModel`'s job.

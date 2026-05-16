@@ -137,28 +137,89 @@ Record all decisions in the spec JSON now. All subsequent gates depend on these 
 
 ## Phase 5: Convert to Build-Tool Format
 
-### 5a: Builder selection -- confirm
+### 5a: Builder selection — three-level block recognition
 
-- If the spec has **no modes/transitions** (pure continuous) -> use `odeBuilder` (v2 default)
-- If the spec has **modes + guard conditions + transitions** -> use `odeBuilder_cps`
+Before routing ANY equation or component to odeBuilder, apply this three-level recognition protocol. The goal: if a standard Simulink block exists for this dynamic, use `blocksetBuilder` — it's cleaner, more maintainable, and composes naturally.
+
+#### Level 1: Static pattern match (no MATLAB call needed)
+
+Check the **Block Recognition Table** in `builders.md`. If the equation pattern matches:
+- `y(t) = u(t-τ)` → Transport Delay
+- `Y(s)/U(s) = b(s)/a(s)` → Transfer Fcn
+- `ẋ = Ax+Bu` → State-Space
+- PID, saturation, dead zone, rate limiter, relay, unit delay, etc.
+
+→ Route to `blocksetBuilder` immediately. No MATLAB call needed.
+
+#### Level 2: Keyword/name discovery (one MATLAB call)
+
+If the paper **names or describes** a component by keyword but it's not in the static table, call `findBlock`:
+
+```matlab
+results = findBlock('servo valve');         % paper says "servo-valve model"
+results = findBlock('butterworth filter');  % paper says "Butterworth low-pass"
+results = findBlock('smith predictor');     % paper says "Smith Predictor"
+results = findBlock('rate limiter');        % paper says "output rate constrained"
+```
+
+If `findBlock` returns a valid library path:
+```matlab
+info = getBlockInfo(results{1});  % check ports, parameters, description
+```
+
+If the block matches what the paper describes → `blocksetBuilder` with that library path.
+
+**When to invoke Level 2:**
+- Paper names a specific technique, filter type, or component by name
+- Paper describes behavior that sounds like a standard block but isn't in Level 1 table
+- You're unsure whether a standard block exists for this function
+- The equation involves something odeBuilder cannot express (delays, discrete dynamics, discontinuities with memory)
+
+#### Level 3: Description/behavior matching (multiple MATLAB calls)
+
+When the paper describes **behavior** without naming a specific block:
+- "output cannot exceed ±25 V" → `findBlock('saturation')` → Saturation block
+- "the signal is sampled at 1 kHz" → `findBlock('zero order hold')` → ZOH block  
+- "velocity is limited to change no faster than 5 m/s²" → `findBlock('rate')` → Rate Limiter
+- "backlash in the gear mechanism introduces 0.5° of play" → `findBlock('backlash')` → Backlash block
+
+For Level 3, the flow is:
+1. LLM interprets the behavior description
+2. Generates candidate keywords
+3. Calls `findBlock(keyword)` for each
+4. Calls `getBlockInfo(path)` to verify the block matches
+5. If confirmed → `blocksetBuilder`; if no match → `odeBuilder`
+
+#### Builder routing (final priority order)
+
+After applying the three levels above:
+1. Empirical data (tables, curves) → `lookupTableBuilder`
+2. **Recognized standard block** (Level 1/2/3 match) → `blocksetBuilder`
+3. Physical network (bidirectional energy) → `simscapeBuilder`
+4. Discrete-event (queues, entities) → `simeventsBuilder`
+5. Pure discrete logic FSM → `stateflowBuilder`
+6. Modes with different ODEs per mode → `odeBuilder_cps`
+7. Novel nonlinear ODEs (no standard block equivalent) → `odeBuilder`
+
+**The static table is a cache; `findBlock` is the authoritative lookup.** When unsure, query — don't guess.
 
 For `odeBuilder_cps`, Phase 5c produces struct arrays instead of a single equation string.
 
 ### 5b: Build strategy -- builder first, then createSubsystem for hierarchy
 
-**ALWAYS build plant dynamics with odeBuilder, then group into subsystems with `Simulink.BlockDiagram.createSubsystem`.** odeBuilder natively supports `\sin`, `\cos`, `\tan`, `\exp`, `\log`, `\abs`, `*`, `/`, `+`, `-`, `^`. This covers nearly all ODE systems -- even 12+ state models with trig products and Coriolis cross-terms.
+**Build novel plant ODEs with odeBuilder, then group into subsystems with `Simulink.BlockDiagram.createSubsystem`.** odeBuilder natively supports `\sin`, `\cos`, `\tan`, `\exp`, `\log`, `\abs`, `*`, `/`, `+`, `-`, `^`. This covers most nonlinear ODE systems -- even 12+ state models with trig products and Coriolis cross-terms. However, if a subsystem is a **recognized dynamic element** (transport delay, transfer function, PID, saturation, state-space, etc.), use `blocksetBuilder` — it produces a cleaner, more maintainable model than trying to express standard blocks as raw ODEs.
 
-| Goes into builder | Goes into MATLAB Function block (Phase 8) | Goes into other programmatic blocks (Phase 8) |
-|---|---|---|
-| All ODEs (`\dot{x} = ...`) including trig, products, fractions | Non-diagonal mass matrix (`M * xdot = f(x)`) requiring `M\f` | PID controllers, complex transfer functions |
-| Algebraic equations (`y = f(x)`) | State-dependent denominators needing singularity protection (`if`/`max`) | Saturation, rate limiters, dead zones |
-| Output equations | Conditional logic (`if`/`else`, clamping) | Lookup tables, efficiency maps |
-| Coupling equations between sections | Nonlinear algebraic (Pacejka, lookup tables) | Switches, conditional logic |
-| 12+ state systems with sin/cos/products | >30 tightly coupled polynomial coefficients sharing intermediates | External data sources (From Workspace) |
-| Coriolis cross-terms (m22*v*r) | | |
-| Linear gains, sums, products | | |
+| Goes into odeBuilder | Goes into blocksetBuilder | Goes into MATLAB Function (Phase 8) | Other Phase 8 blocks |
+|---|---|---|---|
+| Novel nonlinear ODEs (`\dot{x} = ...`) with trig, products, fractions | Transport delays `y=u(t-τ)` | Non-diagonal mass matrix `M\f` | Lookup tables, efficiency maps |
+| Custom algebraic equations (`y = f(x)`) | Transfer functions `b(s)/a(s)` | State-dependent singularity protection | Switches, conditional logic |
+| Non-standard output equations | State-space `ẋ=Ax+Bu` | >30 tightly coupled polynomial coefficients | External data (From Workspace) |
+| 12+ state systems with sin/cos/products | PID controllers | Conditional logic (`if`/`else`) | Signal generators |
+| Coriolis cross-terms (m22*v*r) | Saturation, rate limiters, dead zones | | |
+| Coupling between sections | Discrete TF, unit delays, ZOH | | |
+| Linear gains, sums, products | Relay, backlash, quantizer | | |
 
-**Rule: odeBuilder is ALWAYS used for plant dynamics.** After building flat, use `Simulink.BlockDiagram.createSubsystem(blockHandles, 'Name', 'SubsysName')` to create visual hierarchy. A MATLAB Function block is only used when the builder **structurally cannot express** the equation -- not because it "looks complex."
+**Rule: odeBuilder is used for novel plant ODEs that don't map to any known Simulink block.** After building flat, use `Simulink.BlockDiagram.createSubsystem(blockHandles, 'Name', 'SubsysName')` to create visual hierarchy. A MATLAB Function block is only used when no builder **structurally can express** the equation -- not because it "looks complex." If the equation IS a known block (delay, TF, PID, saturation), use `blocksetBuilder` — it participates in composition just like odeBuilder does.
 
 Structural reasons for MATLAB Function (exhaustive -- if not on this list, use the builder):
 1. **Non-diagonal mass matrix** -- `M * xdot = f(x)` where M has off-diagonal terms requiring `M\f` or `inv(M)*f`

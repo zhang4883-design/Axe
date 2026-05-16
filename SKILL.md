@@ -32,7 +32,7 @@ You are NOT a recipe follower. You are an engineer who makes judgment calls abou
 
 ## Architecture: A-B-C-D-E-F
 
-Every model flows through six stages. Complexity scales **within** each stage — a 2-equation model takes minutes; a 50-state vehicle takes hours. There is no "choose your pipeline" step; the agent makes per-stage decisions based on what the system needs.
+Every model flows through six stages. Complexity scales **within** each stage — a 2-equation model takes minutes; a 50-state multi-subsystem model takes hours. There is no "choose your pipeline" step; the agent makes per-stage decisions based on what the system needs.
 
 ```
 A: INTAKE ─── What are we building? From what source?
@@ -118,11 +118,19 @@ Identify the natural components of the system. Sources of truth for decompositio
 ### B2: Builder Assignment (per component)
 
 ```text
-Component identified
+Component / equation identified
     |
     v
 Is the source empirical data (tables, curves, measured maps)?
     |-- yes --> lookupTableBuilder
+    |
+    no
+    |
+    v
+Does this equation MAP TO A KNOWN BLOCK? (check recognition table in builders.md)
+    (delays, TFs, state-space, PID, saturation, rate limiter, relay,
+     discrete TF, ZOH, tire models, battery models, etc.)
+    |-- yes --> blocksetBuilder
     |
     no
     |
@@ -133,22 +141,31 @@ Is this a physical network (bidirectional energy, circuit, mechanism)?
     no
     |
     v
-Is this a standard engineering component with a validated built-in block?
-    |-- no --> odeBuilder (or odeBuilder_cps if mode switching)
-    |
-    yes
-    |
-    v
-Does user require exact equation reproduction?
-    |-- yes --> odeBuilder
+Is this a discrete-event system (queues, entities, resource allocation)?
+    |-- yes --> simeventsBuilder (+ hybrid fields if continuous dynamics present)
     |
     no
     |
     v
-Are parameters compatible or safely convertible?
-    |-- yes --> blocksetBuilder
-    |-- no  --> odeBuilder
+Is this pure discrete logic (FSM, protocol, mode manager — no ODEs per state)?
+    |-- yes --> stateflowBuilder
+    |
+    no
+    |
+    v
+Does it have distinct operating modes with DIFFERENT ODEs per mode?
+    |-- yes --> odeBuilder_cps
+    |
+    no
+    |
+    v
+odeBuilder (novel nonlinear ODEs that don't map to any known block)
 ```
+
+**Key insight:** The `blocksetBuilder` check comes EARLY — before odeBuilder. Any equation
+the LLM recognizes as a standard dynamic element (transport delay, transfer function,
+PID, saturation, state-space, etc.) should go to `blocksetBuilder`, not odeBuilder.
+odeBuilder is the fallback for truly novel equations.
 
 ### B3: Complexity Assessment
 
@@ -281,12 +298,19 @@ Every builder returns `meta.interface` — a standardized struct from `buildInte
 iface.name        % component name
 iface.builder     % which builder made it
 iface.model       % source model name
-iface.inputs      % struct array: .name, .type ('signal'|'conserving'), .unit, .port_index
+iface.inputs      % struct array: .name, .type ('signal'|'conserving'), .unit, .port_index, .internal_name
 iface.outputs     % struct array: same fields
 iface.conserving  % struct array: .name, .domain, .port_id, .direction
 ```
 
 The LLM defines port names based on physics (states, forces, velocities). `composeModel` auto-detects connection types and inserts Simulink-PS/PS-Simulink converters at domain boundaries.
+
+**`internal_name` field (critical for composition):** When the interface port name differs from the builder's internal block name, set `internal_name` to the actual block name. Examples:
+- odeBuilder input `Ft_drive` → `internal_name: 'Ft'` (the Constant block name)
+- odeBuilder output `velocity` → `internal_name: 'v'` (the Integrator block name)
+- blocksetBuilder input `speed_error` → `internal_name: 'PID Controller'` (the SubSystem block)
+
+`materializePorts` uses `internal_name` to find the correct block to wire to/from. If omitted, it uses the interface `.name` directly (works when LLM-chosen name matches builder's name).
 
 ---
 
@@ -354,28 +378,40 @@ htmlFile = fillReport(outputDir, rpt);
 | System characteristic | Builder | When |
 |---|---|---|
 | Nonlinear ODEs from LaTeX | `odeBuilder` | Default for equation-based models |
-| Distinct operating modes, switching | `odeBuilder_cps` | Clutch, bouncing ball, gear shifts |
-| Empirical data, maps, curves | `lookupTableBuilder` | Engine torque maps, tire data, OCV curves |
-| Standard engineering component | `blocksetBuilder` | Production mode: tires, batteries, motors, PID |
-| Physical network (circuit, mechanism) | `simscapeBuilder` | Bidirectional energy, circuits, thermal, hydraulic |
+| Distinct operating modes, switching | `odeBuilder_cps` | Different ODEs per mode, with state resets |
+| Empirical data, maps, curves | `lookupTableBuilder` | Any n-D input→output relationship from data |
+| Recognized dynamic element (delay, TF, PID, saturation, etc.) | `blocksetBuilder` | Any equation mapping to a known Simulink block |
+| Domain-specific validated component | `blocksetBuilder` | Use `findBlock(keyword)` to discover; any toolbox |
+| Physical network (circuit, mechanism) | `simscapeBuilder` | Bidirectional energy flow, any physical domain |
+| Discrete logic, FSMs, mode managers | `stateflowBuilder` | Control logic, protocols, supervisory control |
+| Discrete-event systems, queues | `simeventsBuilder` | Entity-based: manufacturing, networks, resources |
+| Hybrid DES-continuous | `simeventsBuilder` (hybrid mode) | Event-triggered continuous dynamics |
 
-### odeBuilder Info Mode
+### Builder Info Mode
 ```matlab
-info = odeBuilder('info');       % plugin discovery
-info = simscapeBuilder('info');  % Simscape capabilities
+info = odeBuilder('info');         % plugin discovery
+info = simscapeBuilder('info');    % Simscape capabilities
+info = stateflowBuilder('info');   % Stateflow FSM capabilities
+info = simeventsBuilder('info');   % SimEvents DES capabilities
 ```
 
 ---
 
 ## Block Discovery Tools
 
+These tools serve TWO purposes:
+1. **Stage B (routing decisions):** Determine whether a standard block exists before defaulting to odeBuilder
+2. **Stage C/D (build & compose):** Get exact paths and port info before adding blocks
+
 | Tool | Purpose | When to call |
 |------|---------|-------------|
-| `findBlock(keyword)` | Discover exact library path | When unsure of block path |
-| `getBlockInfo(library)` | Read ports, params, description | Before wiring multi-input blocks |
-| `validateBlock(library, params)` | Pre-flight check | Before addProgrammaticBlocks |
+| `findBlock(keyword)` | Discover exact library path | **Stage B:** when paper names/describes a component and you're unsure if a block exists. **Stage C/D:** when unsure of exact library path. |
+| `getBlockInfo(library)` | Read ports, params, description | **Stage B:** verify a discovered block matches the paper's description. **Stage C/D:** before wiring multi-input blocks. |
+| `validateBlock(library, params)` | Pre-flight check | Before `blocksetBuilder` or `addProgrammaticBlocks` |
 
 **MANDATORY: For any block with 2+ inputs, call `getBlockInfo` BEFORE wiring.**
+
+**ROUTING RULE: If unsure whether a standard block exists for an equation or described behavior, call `findBlock` BEFORE routing to odeBuilder.** The static recognition table in `builders.md` is a fast cache; `findBlock` is the authoritative lookup against the full Simulink library.
 
 ---
 
@@ -383,6 +419,8 @@ info = simscapeBuilder('info');  % Simscape capabilities
 
 | Stage | Call | Purpose |
 |-------|------|---------|
+| B | `findBlock(keyword)` | Discover if standard block exists (Level 2/3 recognition) |
+| B | `getBlockInfo(libraryPath)` | Verify discovered block matches paper's description |
 | C | `[c, m, cellEq] = odeBuilder(eqStr, mdl, ...)` | Build flat model |
 | C | `addSignalLogging(mdl, spec, 'flat')` | Log signals (flat stage) |
 | C | `validateSubsystems(mdl, spec)` | Per-subsystem physics check (if incremental) |
@@ -479,6 +517,8 @@ xToSimV2/
 │   ├── lookupTableBuilder.m
 │   ├── blocksetBuilder.m
 │   ├── simscapeBuilder.m
+│   ├── stateflowBuilder.m      # Pure Stateflow FSMs (discrete logic, no ODEs)
+│   ├── simeventsBuilder.m      # SimEvents DES (queues, servers, resources, hybrid DES-continuous)
 │   ├── normalizeUnsupported.m
 │   └── writeInitFcn.m
 ├── compose/            # Hierarchy, wiring, layout

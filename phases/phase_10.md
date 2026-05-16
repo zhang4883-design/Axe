@@ -220,7 +220,7 @@ For each `validation_figures` entry:
 figFiles = autoPlotValidation(mdl, simOut, spec, figDir);
 ```
 
-This generates one figure per physical subsystem defined in `spec.physical_subsystems`, plus an optional inputs figure. File naming is `fig_<sanitized_subsystem_name>.png`. The helper is **domain-agnostic** — it works for any dynamic system (motors, ships, quadrotors, spring-dampers, etc.) by reading signal groupings from the spec.
+This generates one figure per physical subsystem defined in `spec.physical_subsystems`, plus an optional inputs figure. File naming is `fig_<sanitized_subsystem_name>.png`. The helper is **domain-agnostic** — it works for any dynamic system by reading signal groupings from the spec.
 
 **Generated figures (spec-driven):**
 - One PNG per `spec.physical_subsystems[i]` entry, plotting the signals listed in `.outports`

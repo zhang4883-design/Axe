@@ -139,33 +139,33 @@ This saves `fig_model.png` (top-level) plus `fig_<SubsystemName>.png` for each s
 **Use `fillReport` for the primary HTML report (MANDATORY).** This produces a narrative-quality document matching the skill_test quality bar. The LLM fills a struct; the helper renders fixed-structure HTML.
 
 ```matlab
-rpt.title = '3-DOF Ship Maneuvering Model (RDS-2010)';
-rpt.source = 'Poor, C.A. (1996), SIMULINK Modeling of a Marine Autopilot, NPS Thesis';
+rpt.title = '<Model Name> (<identifier>)';
+rpt.source = '<Author> (<year>), <Title>, <Publication>';
 rpt.introduction = 'One-paragraph introduction describing what the model covers.';
 
 % Subsystem descriptions (equations + parameters + notes)
-rpt.subsystems(1).name = 'PropulsionDynamics';
-rpt.subsystems(1).eq_ref = 'Eq 10a-b';
-rpt.subsystems(1).equations = {'V&#775; = K<sub>1</sub>N<sup>2</sup> &minus; K<sub>2</sub>V<sup>2</sup>'};
-rpt.subsystems(1).parameters = struct('name', {'K1','K2'}, 'value', {'3.441','0.0139'}, 'source', {'HYDROGEN.M','HYDROGEN.M'});
-rpt.subsystems(1).notes = 'Gas turbine propulsion from Tozzi (1973)';
+rpt.subsystems(1).name = '<SubsystemName>';
+rpt.subsystems(1).eq_ref = 'Eq X';
+rpt.subsystems(1).equations = {'<HTML-formatted equation>'};
+rpt.subsystems(1).parameters = struct('name', {'<p1>','<p2>'}, 'value', {'<v1>','<v2>'}, 'source', {'<src>','<src>'});
+rpt.subsystems(1).notes = '<engineering context>';
 
 % Signal flow and interconnections
-rpt.signal_flow = 'CommandGen &rarr; Rudder &rarr; Steering &rarr; EarthPosition &rarr; CommandGen';
-rpt.interconnections = struct('source',{'Rudder'},'signal',{'delta'},'destination',{'Steering'},'notes',{'rad'});
+rpt.signal_flow = '<Subsys1> &rarr; <Subsys2> &rarr; <Subsys3> &rarr; <Subsys1>';
+rpt.interconnections = struct('source',{'<Subsys1>'},'signal',{'<signal_name>'},'destination',{'<Subsys2>'},'notes',{'<unit>'});
 
 % Simulation setup
-rpt.sim_setup.solver = 'ode15s (variable step, stiff)';
-rpt.sim_setup.duration = '600 seconds';
-rpt.sim_setup.initial_conditions = {'V0=23.646 ft/s', 'Xo=-3000 ft'};
+rpt.sim_setup.solver = '<solver> (variable/fixed step)';
+rpt.sim_setup.duration = '<N> seconds';
+rpt.sim_setup.initial_conditions = {'<state1>=<value> <unit>', '<state2>=<value> <unit>'};
 rpt.sim_setup.notes = 'All parameters loaded via InitFcn';
 
 % Tests (MINIMUM 3, must include primary_scenario, must include comparison table)
-rpt.tests(1).name = 'Straight-Line Test';
-rpt.tests(1).description = 'Zero heading error, 14 knots, heading 000.';
-rpt.tests(1).results = {'Xo(600) = 11187.6 ft (expected: 11187.6) -- <span class="pass">exact match</span>'};
-rpt.tests(1).figure = 'straight_line_validation.png';
-rpt.tests(1).caption = 'Figure 1: Straight-line validation.';
+rpt.tests(1).name = '<Test Name>';
+rpt.tests(1).description = '<What this test checks>';
+rpt.tests(1).results = {'<signal>(t_end) = <value> (expected: <ref>) -- <span class="pass">PASS</span>'};
+rpt.tests(1).figure = '<test_figure>.png';
+rpt.tests(1).caption = 'Figure 1: <description>.';
 % ... (test 2, test 3 with comparison table for primary scenario)
 
 rpt.tests(3).comparison = struct('metric',{'Lateral crossing'},'paper',{'~100-150s'},'simulated',{'~587s'},'match',{'Slower'});
@@ -281,9 +281,9 @@ These appear at the top of the report as a citation block. The abstract must als
 
 ```matlab
 % Document mode:
-rpt.photo = struct('path', fullfile(figDir, 'system_photo.png'), 'caption', 'Three-phase induction motor');
+rpt.photo = struct('path', fullfile(figDir, 'system_photo.png'), 'caption', '<Physical system name>');
 % Derivation mode (after compiling TikZ):
-rpt.photo = struct('path', fullfile(figDir, 'vehicle_illustration.png'), 'caption', 'Vehicle longitudinal dynamics model');
+rpt.photo = struct('path', fullfile(figDir, 'system_illustration.png'), 'caption', '<System description>');
 ```
 
 The technical free-body diagram (with force vectors, variable labels, dimensions) goes in `rpt.schematic` — this appears in Section 2 (Governing Equations). These are two different images serving different purposes:
@@ -293,15 +293,15 @@ The technical free-body diagram (with force vectors, variable labels, dimensions
 If `rpt.photo` is not set, the report will have no first image — this is the most common visual gap in generated reports.
 
 **Key `rpt` struct field guidance:**
-- `rpt.model_name` -- Simulink model name (e.g., `'induction_motor_dq'`). **Always set this.** If `rpt.model_figure` is missing or the file doesn't exist, `generateReport` will automatically capture a screenshot of the top-level model and place it in Section 1. This makes the model screenshot foolproof — just set `rpt.model_name = mdl;`.
+- `rpt.model_name` -- Simulink model name. **Always set this** (`rpt.model_name = mdl;`). If `rpt.model_figure` is missing or the file doesn't exist, `generateReport` will automatically capture a screenshot of the top-level model and place it in Section 1.
 - `rpt.model_figure` -- (optional) path to top-level model screenshot PNG. Auto-filled from `rpt.model_name` if not provided. Placed in **Section 1 (Model Structure)**, NOT in `rpt.figures`. Do NOT put `fig_model.png` in `rpt.figures` — that section is only for simulation output plots.
 - `rpt.equations_latex` -- cell array, one per subsystem group, with `\subsection{}` headers. **Each equation must be on its own line in a numbered `align` environment.** Use `\\` between equations. NEVER concatenate multiple equations on one line — this is the #1 report formatting bug.
   ```matlab
   rpt.equations_latex = {
-      ['\subsection{Flux Linkage ODEs}' newline ...
+      ['\subsection{<Subsystem Name>}' newline ...
        '\begin{align}' newline ...
-       '\dot{\lambda}_{ds} &= v_{ds} - \frac{R_s L_r}{\sigma}\lambda_{ds} + \frac{R_s L_m}{\sigma}\lambda_{dr} + \omega_e\lambda_{qs} \\' newline ...
-       '\dot{\lambda}_{qs} &= v_{qs} - \frac{R_s L_r}{\sigma}\lambda_{qs} + \frac{R_s L_m}{\sigma}\lambda_{qr} - \omega_e\lambda_{ds}' newline ...
+       '\dot{x}_1 &= f_1(x_1, x_2, u) \\' newline ...
+       '\dot{x}_2 &= f_2(x_1, x_2, u)' newline ...
        '\end{align}']
   };
   ```

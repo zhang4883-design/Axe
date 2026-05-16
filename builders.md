@@ -9,6 +9,8 @@ MATLAB APIs that turn specs into Simulink models. Each builder handles a differe
 | `lookupTableBuilder` | Empirical data, engine maps, tire curves, efficiency maps | 1-D/2-D/n-D Lookup Table blocks |
 | `blocksetBuilder` | Standard engineering components (tires, batteries, motors, etc.) | Validated built-in domain blocks (Simscape, VDX, Aero, etc.) |
 | `simscapeBuilder` | Physical networks (circuits, mechanisms, thermal, hydraulic) | Simscape model with bidirectional energy ports |
+| `stateflowBuilder` | Pure discrete FSMs, mode managers, supervisory control, protocols | Stateflow chart with Inport/Outport blocks |
+| `simeventsBuilder` | Discrete-event simulation, queues, hybrid DES-continuous | SimEvents entity-flow model (optionally hybrid) |
 
 ---
 
@@ -419,25 +421,146 @@ info = lookupTableBuilder('info')
 ### When to Use
 
 - Source provides data tables or measured curves
-- Engine torque maps, tire force data, efficiency maps
-- Battery OCV vs SOC
-- Aerodynamic coefficients vs speed/angle
+- Any n-D empirical relationship (input breakpoints → output values)
+- Coefficient tables indexed by operating conditions
+- Efficiency/performance maps from manufacturer datasheets
 - Any empirical relationship without a clean closed-form equation
 
 ### Example
 
 ```matlab
-spec.name = 'EngineTorqueMap';
-spec.breakpoints = {1000:500:6000, 0:0.2:1};
-spec.tableData = torqueMatrix;  % [11 x 6]
-spec.inputNames = {'engine_rpm', 'throttle'};
-spec.outputName = 'torque_Nm';
-[blk, meta] = lookupTableBuilder(spec, 'engine_model', 'DataSource', 'workspace');
+spec.name = '<ComponentName>';
+spec.breakpoints = {bp1_vector, bp2_vector};   % one per input dimension
+spec.tableData = dataMatrix;                    % n-D array matching breakpoint grid
+spec.inputNames = {'<input1_name>', '<input2_name>'};
+spec.outputName = '<output_name>';
+[blk, meta] = lookupTableBuilder(spec, '<model_name>', 'DataSource', 'workspace');
 ```
 
 ---
 
-## blocksetBuilder — Domain Block Builder
+## blocksetBuilder — Recognized Component Builder
+
+**Design principle:** Use `blocksetBuilder` whenever the LLM **recognizes** an equation as mapping to a known Simulink block. Use `odeBuilder` only when the equation does NOT map to any known block. Recognition is the boundary — not component complexity or toolbox licensing.
+
+### Block Recognition Table
+
+Before routing equations to `odeBuilder`, check this table. If an equation matches a pattern below, use `blocksetBuilder` instead.
+
+#### Continuous Dynamics
+
+| Equation pattern | Recognized as | Library path | Key parameters |
+|---|---|---|---|
+| `y(t) = u(t - τ)` | Transport delay | `simulink/Continuous/Transport Delay` | `DelayTime` |
+| `y(t) = u(t - d(t))` | Variable delay | `simulink/Continuous/Variable Transport Delay` | `MaximumDelay` |
+| `Y(s)/U(s) = b(s)/a(s)` | Transfer function | `simulink/Continuous/Transfer Fcn` | `Numerator`, `Denominator` |
+| `ẋ=Ax+Bu, y=Cx+Du` | State-space | `simulink/Continuous/State-Space` | `A`, `B`, `C`, `D`, `X0` |
+| `Y(s)/U(s) = K·∏(s-z)/∏(s-p)` | Zero-pole-gain | `simulink/Continuous/Zero-Pole` | `Zeros`, `Poles`, `Gain` |
+| `u = Kp·e + Ki·∫e + Kd·ė` | PID controller | `simulink/Continuous/PID Controller` | `P`, `I`, `D`, `N` |
+| `G(s) = K/(τs+1)` | First-order lag | `simulink/Continuous/Transfer Fcn` | `Numerator=[K]`, `Denominator=[τ 1]` |
+| `G(s) = ωn²/(s²+2ζωns+ωn²)` | Second-order | `simulink/Continuous/Transfer Fcn` | `Num=[wn^2]`, `Den=[1 2*z*wn wn^2]` |
+| Padé approx of `e^{-sτ}` | Padé delay | `simulink/Continuous/Transfer Fcn` | Compute Padé coefficients |
+
+#### Discontinuities / Nonlinearities
+
+| Equation pattern | Recognized as | Library path | Key parameters |
+|---|---|---|---|
+| `y = clamp(u, lo, hi)` or `y = min(max(u,lo),hi)` | Saturation | `simulink/Discontinuities/Saturation` | `UpperLimit`, `LowerLimit` |
+| `y = 0 for |u|<δ, y = u-δ·sign(u)` | Dead zone | `simulink/Discontinuities/Dead Zone` | `LowerValue`, `UpperValue` |
+| `|ẏ| ≤ R` (rate-limited output) | Rate limiter | `simulink/Discontinuities/Rate Limiter` | `RisingSlewLimit`, `FallingSlewLimit` |
+| Backlash / hysteresis band | Backlash | `simulink/Discontinuities/Backlash` | `BacklashWidth`, `InitialOutput` |
+| `y = Δ·round(u/Δ)` | Quantizer | `simulink/Discontinuities/Quantizer` | `QuantizationInterval` |
+| `y = sign(u)·max(0, |u|-Fc)` | Coulomb friction | `simulink/Discontinuities/Coulomb & Viscous Friction` | `Coulomb`, `Viscous` |
+| `y = {a if u>on, b if u<off}` | Relay | `simulink/Discontinuities/Relay` | `OnSwitchValue`, `OffSwitchValue`, `OnOutputValue`, `OffOutputValue` |
+
+#### Discrete-Time
+
+| Equation pattern | Recognized as | Library path | Key parameters |
+|---|---|---|---|
+| `y[k] = u[k-1]` | Unit delay | `simulink/Discrete/Unit Delay` | `SampleTime`, `InitialCondition` |
+| `y[k] = u[k-N]` | Integer delay | `simulink/Discrete/Tapped Delay` | `DelayOrder`, `SampleTime` |
+| `Y(z)/U(z) = b(z)/a(z)` | Discrete TF | `simulink/Discrete/Discrete Transfer Fcn` | `Numerator`, `Denominator`, `SampleTime` |
+| `x[k+1]=Ax[k]+Bu[k]` | Discrete state-space | `simulink/Discrete/Discrete State-Space` | `A`, `B`, `C`, `D`, `SampleTime`, `X0` |
+| Continuous → sampled | Zero-order hold | `simulink/Discrete/Zero-Order Hold` | `SampleTime` |
+| Digital filter coefficients | Discrete filter | `simulink/Discrete/Discrete Filter` | `Numerator`, `Denominator`, `SampleTime` |
+
+#### Domain Blocksets (Toolbox-Specific)
+
+Many Simulink toolboxes provide validated blocks for domain-specific components. **Do NOT memorize library paths — use `findBlock(keyword)` to discover them at runtime.** Library paths change between releases and depend on installed toolboxes.
+
+The process for any domain-specific component:
+1. Identify the component by keyword from the paper (e.g., "battery", "tire", "atmosphere model")
+2. Call `findBlock('<keyword>')` to discover if a library block exists
+3. Call `getBlockInfo(path)` to verify it matches the paper's model
+4. If confirmed → `blocksetBuilder`; if no match → `odeBuilder`
+
+This applies to ALL toolboxes: Vehicle Dynamics, Simscape Electrical, Aerospace, Powertrain, Robotics, Communications, etc. The static table above covers generic Simulink blocks; domain-specific blocks are discovered dynamically.
+
+### Three-Level Recognition Protocol
+
+The static table above is **Level 1** — a fast cache for common patterns. It is NOT exhaustive. Simulink has thousands of blocks across all toolboxes, and the table only covers ~30. When Level 1 doesn't match, use Levels 2 and 3 before defaulting to odeBuilder.
+
+#### Level 1: Static pattern match (no MATLAB call)
+
+Scan the tables above. If the equation form matches → `blocksetBuilder` immediately.
+
+**Cost:** Zero. LLM reads the table from context.
+**Coverage:** ~30 most common patterns (delays, TFs, PID, saturation, discrete, etc.)
+
+#### Level 2: Keyword/name discovery via `findBlock`
+
+When the paper **names** a component or technique but it's not in the Level 1 table:
+
+```matlab
+results = findBlock('servo valve');       % paper says "servo-valve actuator"
+results = findBlock('dead zone');         % paper says "dead zone nonlinearity"
+results = findBlock('Smith Predictor');   % paper says "Smith Predictor for dead-time"
+results = findBlock('backlash');          % paper says "gear backlash of 0.5°"
+results = findBlock('coulomb');           % paper says "Coulomb friction model"
+```
+
+If `findBlock` returns results, verify with `getBlockInfo`:
+```matlab
+info = getBlockInfo(results(1).library);
+% Check: do the ports/params match what the paper describes?
+```
+
+If confirmed → `blocksetBuilder` with that library path.
+
+**Cost:** 1-2 MATLAB calls.
+**Coverage:** Anything whose block name contains a searchable keyword.
+
+**When to invoke Level 2:**
+- Paper names a specific technique, filter type, or component
+- Paper describes behavior that sounds like a standard block
+- You're unsure whether a standard block exists
+- The equation involves something odeBuilder cannot express (delays, discrete, discontinuities with memory)
+
+#### Level 3: Behavior-to-keyword inference
+
+When the paper describes **behavior** without naming a block:
+
+| Paper says | LLM infers | `findBlock` query |
+|---|---|---|
+| "output cannot exceed ±25 V" | Clamping/limiting | `findBlock('saturation')` |
+| "signal is sampled every 1 ms" | Sample-and-hold | `findBlock('zero order hold')` |
+| "velocity limited to 5 m/s² change rate" | Rate constraint | `findBlock('rate limiter')` |
+| "0.5° of play in the gear mesh" | Mechanical backlash | `findBlock('backlash')` |
+| "first-order sensor lag, τ = 50 ms" | Low-pass dynamics | `findBlock('transfer')` → use TF with `[1]/[0.05 1]` |
+| "PWM switching at 20 kHz" | Pulse generator | `findBlock('pulse')` |
+| "lookup for efficiency vs speed" | Interpolation | Route to `lookupTableBuilder` |
+
+**Cost:** 2-3 MATLAB calls (findBlock + getBlockInfo).
+**Coverage:** Anything the LLM can describe in engineering terms.
+
+#### When all levels fail → odeBuilder
+
+If none of the three levels finds a matching block, the equation is a **novel ODE** — route to `odeBuilder`. Common examples:
+- Custom nonlinear coupling between multiple states
+- Paper-specific empirical models with no standard form
+- Coupled PDEs discretized into ODEs
+- Novel hybrid formulations
+- Equations with multiple interacting state variables and no standard block decomposition
 
 ### Function Signature
 
@@ -532,6 +655,182 @@ spec.alternative = 'Equation-based: Gain+Integrator+Derivative blocks';
 [blk, meta] = blocksetBuilder(spec, 'control_model');
 ```
 
+### blocksetBuilder vs addProgrammaticBlocks
+
+Both can add blocks, but they serve different roles in the pipeline:
+
+| | `blocksetBuilder` | `addProgrammaticBlocks` |
+|---|---|---|
+| **Stage** | C (Build) — creates a system component | D (Compose) — augments existing model |
+| **Lifecycle** | Participates in `executePlan` composition | Runs after composition is complete |
+| **Interface** | Returns `buildInterface`-compatible struct for wiring | No interface — wires directly at top level |
+| **Validation** | License check + `validateBlock` pre-flight | None — trusts the spec |
+| **Traceability** | Full: source equation, recognized model, reason | None |
+| **Fallback** | Returns recommendation to use odeBuilder if unavailable | Warns and continues |
+| **Scope** | One validated component per call | Batch of blocks in one call |
+| **Use case** | "This subsystem IS a transport delay" | "Add a Step input and wire it to port 3" |
+
+**Rule of thumb:**
+- If the block represents a **recognized component** from the paper's equations → `blocksetBuilder`
+- If the block is **infrastructure** added after the model is built (test signals, logging, manual overrides) → `addProgrammaticBlocks`
+
+---
+
+## Discrete-Time Equation Handling
+
+Three tiers handle discrete-time systems. The choice depends on equation linearity and complexity.
+
+### Tier 1: Linear discrete → blocksetBuilder (conversion guidance)
+
+When a paper presents linear difference equations, convert them to standard block parameters:
+
+#### Difference equation → Discrete Transfer Function
+
+Paper form: `y[k] + a1*y[k-1] + ... + an*y[k-n] = b0*u[k] + b1*u[k-1] + ... + bm*u[k-m]`
+
+```matlab
+% Convert to Discrete Transfer Fcn block
+spec.name = 'DigitalFilter';
+spec.library = 'simulink/Discrete/Discrete Transfer Fcn';
+spec.parameters = struct( ...
+    'Numerator', '[b0 b1 ... bm]', ...   % numerator coefficients
+    'Denominator', '[1 a1 ... an]', ...   % denominator (leading 1)
+    'SampleTime', 'Ts');                   % sample period in seconds
+```
+
+#### Discrete state equations → Discrete State-Space
+
+Paper form: `x[k+1] = A*x[k] + B*u[k]`, `y[k] = C*x[k] + D*u[k]`
+
+```matlab
+spec.name = 'DiscreteController';
+spec.library = 'simulink/Discrete/Discrete State-Space';
+spec.parameters = struct( ...
+    'A', mat2str(A), ...     % n×n state matrix
+    'B', mat2str(B), ...     % n×m input matrix
+    'C', mat2str(C), ...     % p×n output matrix
+    'D', mat2str(D), ...     % p×m feedthrough matrix
+    'X0', mat2str(x0), ...   % initial state vector
+    'SampleTime', 'Ts');
+```
+
+#### Z-transform → coefficient vectors
+
+| Paper notation | Conversion |
+|---|---|
+| `H(z) = (z+0.5)/(z^2 - 1.2z + 0.4)` | Num=`[1 0.5]`, Den=`[1 -1.2 0.4]`, in **descending** z powers |
+| `H(z^{-1}) = (1+0.5z^{-1})/(1-1.2z^{-1}+0.4z^{-2})` | Same — already in z^{-1} form = descending z powers |
+| Bilinear/Tustin from `G(s)` | `[num,den] = c2d(tf(numS,denS), Ts, 'tustin')` |
+| ZOH discretization from `G(s)` | `[num,den] = c2d(tf(numS,denS), Ts, 'zoh')` |
+
+#### Discrete PID (velocity/positional form)
+
+Paper form: `u[k] = u[k-1] + Kp*(e[k]-e[k-1]) + Ki*Ts*e[k] + Kd/Ts*(e[k]-2e[k-1]+e[k-2])`
+
+```matlab
+spec.name = 'DiscretePID';
+spec.library = 'simulink/Discrete/Discrete PID Controller';
+spec.parameters = struct( ...
+    'P', num2str(Kp), ...
+    'I', num2str(Ki), ...
+    'D', num2str(Kd), ...
+    'N', '100', ...              % filter coefficient
+    'SampleTime', 'Ts');
+spec.source_equation = 'Velocity-form discrete PID';
+spec.recognized_model = 'Discrete PID controller';
+```
+
+#### Recursive filter (IIR/FIR)
+
+Paper form: `y[k] = sum(b_i * u[k-i]) - sum(a_j * y[k-j])`
+
+```matlab
+spec.name = 'RecursiveFilter';
+spec.library = 'simulink/Discrete/Discrete Filter';
+spec.parameters = struct( ...
+    'Numerator', '[b0 b1 b2 ...]', ...
+    'Denominator', '[1 a1 a2 ...]', ...
+    'SampleTime', 'Ts');
+```
+
+### Tier 2: Nonlinear discrete → odeBuilder with `'Discrete'` (planned)
+
+For nonlinear difference equations like `x[k+1] = f(x[k], u[k])` that don't map to any standard block, a future extension to odeBuilder will support:
+
+```matlab
+% PLANNED — not yet implemented
+eqStr = '"\next{x1} = a*x1 + b*\sin(x2)" "\next{x2} = x1*x2 - c*u"';
+[c, m, cellEq] = odeBuilder(eqStr, 'nonlinear_discrete', ...
+    'Params', struct('a',0.9,'b',0.3,'c',1.2), ...
+    'IC', struct('x1',1,'x2',0), ...
+    'Discrete', 0.01);  % Ts = 10 ms
+```
+
+When `'Discrete'` is specified:
+- Parser recognizes `\next{x}` notation (instead of `\dot{x}`)
+- Builds **Unit Delay** blocks instead of Integrators
+- Sets sample time on Unit Delay blocks
+- All other wiring (algebraic, output equations, Constant blocks) remains identical
+
+**Current workaround** (until implemented): Build with odeBuilder using `\dot{x}` notation, then manually replace Integrators with Unit Delay blocks and set sample time. Or use a MATLAB Function block (Tier 3).
+
+### Tier 3: Algorithmic discrete — blocksetBuilder first, MATLAB Function as fallback
+
+**Apply the three-level recognition protocol FIRST.** Many "algorithmic" components have standard Simulink blocks:
+
+| Algorithm | Standard block | Toolbox | `findBlock` query |
+|---|---|---|---|
+| Linear Kalman Filter | Kalman Filter | Control System Toolbox | `findBlock('kalman')` |
+| Extended Kalman Filter | Extended Kalman Filter | Control System Toolbox | `findBlock('extended kalman')` |
+| Unscented Kalman Filter | Unscented Kalman Filter | Control System Toolbox | `findBlock('unscented kalman')` |
+| Particle Filter | Particle Filter | Navigation Toolbox | `findBlock('particle filter')` |
+| RLS adaptive filter | RLS Filter | DSP System Toolbox | `findBlock('RLS')` |
+| LMS adaptive filter | LMS Filter | DSP System Toolbox | `findBlock('LMS')` |
+| PID autotuner | PID Tuner | Control System Toolbox | `findBlock('PID tuner')` |
+| Neural network (inference) | Predict | Deep Learning Toolbox | `findBlock('predict')` |
+
+**Decision flow:**
+
+```
+Paper describes a discrete algorithm
+    |
+    v
+Does a standard block exist? (findBlock)
+    |-- yes, paper uses standard formulation → blocksetBuilder
+    |-- yes, but paper customizes it (extra logic, non-standard interface) → MATLAB Function
+    |-- no → MATLAB Function
+    |-- yes, but toolbox not licensed → MATLAB Function (fallback)
+```
+
+**When blocksetBuilder (standard block):**
+- Paper says "Kalman filter with matrices A, B, C, Q, R" → set matrices as block parameters
+- Paper says "RLS with forgetting factor λ=0.99" → set as block parameter
+- Paper uses the algorithm in its textbook form with no modifications
+
+**When MATLAB Function (custom/non-standard):**
+
+| Scenario | Why block won't work |
+|---|---|
+| Custom covariance reset logic | Block doesn't expose internal state for conditional modification |
+| Variable-structure observer (switching models) | Conditional model selection not in standard block |
+| Paper's EKF uses non-standard Jacobian computation | Block expects specific function signature |
+| Trellis search / dynamic programming | No standard block exists |
+| Paper adds saturation/anti-windup inside the estimator | Block's internal structure is fixed |
+
+For MATLAB Function blocks, the surrounding plant is still built with odeBuilder; the MATLAB Function receives states via input ports and outputs control/estimated signals:
+
+```matlab
+% Phase 8: add MATLAB Function for custom estimator
+pb(1).name = 'CustomEKF';
+pb(1).type = 'MATLABFunction';
+pb(1).value = ekfCode;  % string with function body
+pb(1).inputs = struct('signal',{{'y_meas','u_cmd'}},'source',{{'block','block'}});
+pb(1).outputs = struct('port',1,'target','PlantInput','target_port',1);
+addProgrammaticBlocks(mdl, pb);
+```
+
+**Key rule:** Check `findBlock` before assuming MATLAB Function is needed. Don't decompose matrix operations into individual Simulink blocks — but DO use standard blocks when they exist.
+
 ---
 
 ## simscapeBuilder — Physical Network Builder
@@ -579,7 +878,7 @@ Each element's `.nodes` is a 2-element cell: `{'+_node', '-_node'}`.
 3. **Two-terminal elements**: `LConn1`=positive, `RConn1`=negative
 4. **Sensors**: `LConn1`=+, `RConn1`=measurement output (PS), `RConn2`=- terminal
 5. **Parameter names are lowercase** in Simscape blocks (`v0` not `V0`, `R` not `Resistance`)
-6. **`ReturnWorkspaceOutputs='off'`** required for ToWorkspace blocks
+6. **Signal logging** via `DataLogging` on PS-Simulink converter outputs — access via `simOut.logsout.get('name')` (consistent with odeBuilder)
 7. Solver Configuration and Reference MUST share a physical node
 
 ### Supported Domains
@@ -624,4 +923,376 @@ spec.sensors(1) = struct('name','Vc_sense', ...
     'nodes',{{'n2','gnd'}}, 'output','Vc');
 spec.ground_node = 'gnd';
 [mdl, meta] = simscapeBuilder(spec, 'rc_circuit');
+```
+
+---
+
+## stateflowBuilder — Pure Discrete FSM Builder
+
+Builds **pure Stateflow state machines** — no ODEs per state, no Simulink-based states. For supervisory control, protocol controllers, mode managers, and any logic-only FSM. Distinct from `odeBuilder_cps` which embeds continuous dynamics inside each state.
+
+### Function Signature
+
+```matlab
+[mdl, meta, info] = stateflowBuilder(spec, modelName)
+[mdl, meta, info] = stateflowBuilder(spec, modelName, 'SampleTime', '0.01', ...)
+info = stateflowBuilder('info')
+```
+
+### Spec Struct Fields
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `.states` | Yes | Struct array of states (see below) |
+| `.transitions` | Yes | Struct array of transitions (see below) |
+| `.inputs` | No | Struct array: `.name`, `.type` (default `'double'`), `.size` (default `'1'`) |
+| `.outputs` | No | Struct array: `.name`, `.type`, `.size` |
+| `.initial` | No | String — name of the initial state (default: first state) |
+| `.local_data` | No | Struct array: `.name`, `.type`, `.initial_value` |
+| `.events` | No | Struct array: `.name`, `.scope` (`'Input'`/`'Output'`/`'Local'`) |
+| `.description` | No | String — model description |
+
+### State Struct
+
+```matlab
+spec.states(1).name = 'Idle';
+spec.states(1).entry = 'y = 0;';       % (optional) entry action
+spec.states(1).during = '';             % (optional) during action
+spec.states(1).exit = '';               % (optional) exit action
+spec.states(1).parent = '';             % (optional) parent state name for hierarchy
+```
+
+**Hierarchy:** Set `.parent` to the name of a containing state. The builder uses **position containment** — children are placed inside the parent's bounding box in chart coordinates. Do NOT expect constructor-based hierarchy (Stateflow ignores it).
+
+### Transition Struct
+
+```matlab
+spec.transitions(1).from = 'Idle';       % source state ('' for default transition)
+spec.transitions(1).to = 'Running';      % destination state
+spec.transitions(1).guard = 'start == 1'; % (optional) condition
+spec.transitions(1).action = 'count = 0;'; % (optional) transition action
+```
+
+### Name-Value Pairs
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `'SampleTime'` | `'0.01'` | Discrete sample time (string!) |
+| `'Layout'` | `true` | Auto-arrange after build |
+
+### Critical API Notes (R2025b)
+
+1. **`SampleTime` must be a string**, not numeric: `set_param(chartBlk, 'SampleTime', '0.01')`
+2. **`ChartUpdate = 'DISCRETE'`** — pure discrete chart, no inherited sample time
+3. **Hierarchy = position containment** — a child state's bounding box must be INSIDE the parent's box in chart coordinates. `Stateflow.State(parent)` does NOT make it a child.
+4. **`LabelString` format**: `'StateName\nentry: action;\nduring: action;\nexit: action;'`
+5. **Default transition**: `Stateflow.Transition(chart)` with `.Source = []` and `.Destination = initialState`
+6. **Typed I/O**: Use `Stateflow.Data` with `Scope='Input'`/`'Output'`, `DataType`, `Props.InitialValue`
+7. **`containers.Map.Count`** returns `uint64` — cast to `double()` before arithmetic
+
+### Auto-Generated Infrastructure
+
+The builder automatically:
+- Creates `Inport` blocks for each input and wires to the chart
+- Creates `Outport` blocks for each output and wires from the chart
+- Sets `ChartUpdate = 'DISCRETE'` and `SampleTime` on the chart block
+
+### When to Use
+
+- Pure control logic (no physics per state)
+- Mode managers (select operating regime, no ODE switching)
+- Protocol state machines (handshakes, communication sequences)
+- Supervisory controllers (enable/disable subsystems based on conditions)
+
+### When NOT to Use (use odeBuilder_cps instead)
+
+- Each mode has its own continuous dynamics (ODEs differ per state)
+- Transitions reset state variables (physical state resets)
+- Hybrid systems where modes contain integrators
+
+### Example
+
+```matlab
+% Traffic light FSM
+spec.states(1) = struct('name','Red','entry','light=1;','during','','exit','','parent','');
+spec.states(2) = struct('name','Green','entry','light=2;','during','','exit','','parent','');
+spec.states(3) = struct('name','Yellow','entry','light=3;','during','','exit','','parent','');
+
+spec.transitions(1) = struct('from','Red','to','Green','guard','after(30,sec)','action','');
+spec.transitions(2) = struct('from','Green','to','Yellow','guard','after(25,sec)','action','');
+spec.transitions(3) = struct('from','Yellow','to','Red','guard','after(5,sec)','action','');
+
+spec.outputs(1) = struct('name','light','type','double','size','1');
+spec.initial = 'Red';
+
+[mdl, meta] = stateflowBuilder(spec, 'traffic_light');
+```
+
+---
+
+## simeventsBuilder — Discrete-Event Simulation Builder
+
+Builds **SimEvents discrete-event models** — entity-flow networks for queuing systems, manufacturing lines, resource allocation, and packet networks. Supports **hybrid DES-continuous** mode for systems where continuous dynamics interact with entity events (like tank filling, batch process control).
+
+### Function Signature
+
+```matlab
+[mdl, meta, info] = simeventsBuilder(spec, modelName)
+[mdl, meta, info] = simeventsBuilder(spec, modelName, 'StopTime', '200', 'EntityType', 'Structured')
+info = simeventsBuilder('info')
+```
+
+### Spec Struct Fields — Core DES
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `.blocks` | Yes | Struct array of DES blocks (see Block Types below) |
+| `.connections` | Yes | Struct array: `.from`, `.from_port`, `.to`, `.to_port` |
+| `.attributes` | No | Struct array: `.name`, `.initial` (entity attributes on generators) |
+| `.signal_inputs` | No | Simulink→DES bridge: `.name`, `.target`, `.target_port`, `.use_message` |
+| `.signal_outputs` | No | DES→Simulink bridge: `.name`, `.source`, `.source_port`, `.use_message` |
+| `.resources` | No | Struct array: `.name`, `.amount` (resource pools) |
+| `.description` | No | String |
+
+### Spec Struct Fields — Hybrid DES-Continuous
+
+These fields enable hybrid mode (solver switches from `VariableStepDiscrete` to `ode45`):
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `.simulink_functions` | No | Callable Simulink Functions (entity actions invoke them) |
+| `.continuous_dynamics` | No | Integrators, gains, sums running alongside DES |
+| `.continuous_wiring` | No | Wiring between continuous blocks (supports `DataStoreRead:/Write:`) |
+| `.hit_crossings` | No | Threshold detectors (continuous→event bridge) |
+| `.data_stores` | No | Shared state between DES entity actions and continuous blocks |
+
+### Block Types
+
+| Type string | SimEvents block | Entity ports |
+|---|---|---|
+| `'generator'` | Entity Generator | 1 out |
+| `'queue'` | Entity Queue | 1 in, 1 out |
+| `'server'` | Entity Server | 1 in, 1 out |
+| `'terminator'` | Entity Terminator | 1 in |
+| `'gate'` | Entity Gate | 1 in, 1 out, 1 control (message!) |
+| `'output_switch'` | Entity Output Switch | 1 in, N out |
+| `'input_switch'` | Entity Input Switch | N in, 1 out |
+| `'delay'` | Entity Transport Delay | 1 in, 1 out |
+| `'resource_pool'` | Resource Pool | (standalone, no entity ports) |
+| `'resource_acquirer'` | Resource Acquirer | 1 in, 1 out |
+| `'resource_releaser'` | Resource Releaser | 1 in, 1 out |
+| `'batch_creator'` | Entity Batch Creator | 1 in, 1 out |
+| `'batch_splitter'` | Entity Batch Splitter | 1 in, 1 out |
+| `'replicator'` | Entity Replicator | 1 in, 1+ out |
+| `'entity_store'` | Entity Store | 1 in |
+| `'entity_find'` | Entity Find | 1 out |
+| `'entity_selector'` | Entity Selector | 1 in, 1 out |
+| `'message_send'` | Message Send | 1 signal in, 1 msg out |
+| `'message_receive'` | Message Receive | 1 msg in, 1 signal out |
+| `'discrete_event_chart'` | Discrete-Event Chart | varies |
+
+### Block Struct
+
+```matlab
+spec.blocks(i).name = 'Buffer';       % instance name
+spec.blocks(i).type = 'queue';         % from table above
+spec.blocks(i).parameters = struct('Capacity','50', 'QueueType','FIFO');
+spec.blocks(i).actions = struct('entry','', 'exit','', 'service_complete','');
+```
+
+### Simulink Function Struct (Hybrid Mode)
+
+Simulink Functions are callable from entity actions. They bridge the DES and continuous domains via Data Stores.
+
+```matlab
+spec.simulink_functions(1).name = 'startFilling';
+spec.simulink_functions(1).arguments = {'capacity'};   % input args
+spec.simulink_functions(1).returns = {'started'};      % output returns
+spec.simulink_functions(1).body(1) = struct( ...
+    'name', 'WriteCapacity', ...
+    'type', 'DataStoreWrite', ...
+    'library', 'simulink/Signal Routing/Data Store Write', ...
+    'parameters', struct('DataStoreName', 'TargetCapacity'));
+spec.simulink_functions(1).body_wiring(1) = struct( ...
+    'from', 'arg:capacity', 'from_port', 1, ...  % 'arg:name' references input argument
+    'to', 'WriteCapacity', 'to_port', 1);
+spec.simulink_functions(1).body_wiring(2) = struct( ...
+    'from', 'SomeBlock', 'from_port', 1, ...
+    'to', 'ret:started', 'to_port', 1);          % 'ret:name' references output return
+```
+
+**Key**: The default `u->y` line inside Simulink Functions is auto-deleted before custom wiring.
+
+### Continuous Dynamics Struct (Hybrid Mode)
+
+```matlab
+spec.continuous_dynamics(1) = struct('name','FlowRate', 'type','constant', ...
+    'parameters', struct('Value','2'));
+spec.continuous_dynamics(2) = struct('name','FillIntegrator', 'type','integrator', ...
+    'parameters', struct('InitialCondition','0'));
+```
+
+Supported types: `integrator`, `transfer_fcn`, `gain`, `sum`, `constant`, `product`, `math_function`, `scope`, `data_store_read`, `data_store_write`, `switch`, `saturation`, `abs`, `mux`, `demux`.
+
+### Continuous Wiring Struct (Hybrid Mode)
+
+```matlab
+spec.continuous_wiring(1) = struct('from','FlowRate','from_port',1,'to','FillIntegrator','to_port',1);
+spec.continuous_wiring(2) = struct('from','FillIntegrator','from_port',1, ...
+    'to','DataStoreWrite:CurrentFill','to_port',1);  % auto-creates DSW block
+spec.continuous_wiring(3) = struct('from','DataStoreRead:TargetCapacity','from_port',1, ...
+    'to','DiffBlock','to_port',2);                   % auto-creates DSR block
+```
+
+**Special syntax:**
+- `'DataStoreRead:StoreName'` — auto-creates a Data Store Read block for that store
+- `'DataStoreWrite:StoreName'` — auto-creates a Data Store Write block for that store
+
+### Hit Crossing Struct (Hybrid Mode)
+
+```matlab
+spec.hit_crossings(1).name = 'CapacityReached';
+spec.hit_crossings(1).offset = '0';         % threshold value
+spec.hit_crossings(1).direction = 'rising';  % 'rising', 'falling', 'either'
+spec.hit_crossings(1).source = 'FillDifference'; % continuous block feeding detector
+spec.hit_crossings(1).source_port = 1;
+spec.hit_crossings(1).target = 'FillStation';    % (optional) DES block to notify via Message Send
+spec.hit_crossings(1).target_port = 2;           % (optional) which port on target
+```
+
+When `.target` is specified, the builder auto-inserts a **Message Send** block between the Hit Crossing output and the DES target.
+
+### Data Store Struct (Hybrid Mode)
+
+```matlab
+spec.data_stores(1) = struct('name','TargetCapacity', 'initial_value','100');
+spec.data_stores(2) = struct('name','CurrentFill', 'initial_value','0');
+```
+
+### Critical API Notes (R2025b)
+
+1. **Library is `sldelib`** (not `simeventslib`): `'sldelib/Entity Generator'`
+2. **Multi-line block names** use `sprintf` with `\n`: `sprintf('sldelib/Entity\nOutput Switch')`
+3. **Hit Crossing library path** needs space before newline: `sprintf('simulink/Discontinuities/Hit \nCrossing')`
+4. **Entity Gate control port expects messages**, not signals — use Message Send to bridge
+5. **Stats ports** (`NumberEntitiesInBlock='on'`) don't work with Structured entity type in R2025b
+6. **`ver('slde')`** to check SimEvents version (not `ver('simevents')`)
+7. **Solver selection**: pure DES → `VariableStepDiscrete`; hybrid → `ode45`
+8. Simulink Functions are `SubSystem` blocks with a `TriggerPort` (not Function-Call Subsystems)
+
+### Hybrid Architecture Pattern (Tank-Filling Style)
+
+The hybrid DES-continuous pattern from the MathWorks tank-filling example:
+
+```
+┌─────────────────────────────────────────────────────┐
+│  DES DOMAIN (entity flow)                           │
+│  Generator → Queue → Server → Terminator            │
+│       │                  │                          │
+│       │   entity action calls                       │
+│       │   startFilling(capacity)                    │
+│       v                  v                          │
+├─────────────────────────────────────────────────────┤
+│  BRIDGE (Simulink Functions + Data Stores)          │
+│  startFilling() writes TargetCapacity to DS         │
+│  release() reads CurrentFill from DS                │
+├─────────────────────────────────────────────────────┤
+│  CONTINUOUS DOMAIN (signal flow)                    │
+│  FlowRate → Integrator → [DSW: CurrentFill]        │
+│             Integrator ─┬─ Sum(−) ← [DSR: Target]  │
+│                         └── Hit Crossing → MsgSend  │
+│                                           → Server  │
+└─────────────────────────────────────────────────────┘
+```
+
+**Key design principles:**
+- Entity actions communicate with continuous domain via **Simulink Functions** that read/write **Data Stores**
+- Continuous dynamics (integrators) run independently at the top level
+- **Hit Crossing** detects threshold events and bridges back to DES via **Message Send**
+- The two domains share state through Data Store Memory blocks
+
+### When to Use simeventsBuilder
+
+- Queuing systems (M/M/1, M/M/c, priority queues)
+- Manufacturing lines (workstations, conveyors, batching)
+- Resource allocation (shared machines, operators, tools)
+- Packet/communication networks
+- **Hybrid:** Continuous processes triggered/controlled by discrete events (tank filling, batch reactors, traffic flow)
+
+### When NOT to Use
+
+- Continuous-only systems (use odeBuilder)
+- Mode-switching with ODEs per mode (use odeBuilder_cps)
+- Pure logic FSMs without entity flow (use stateflowBuilder)
+
+### Example — Pure DES (M/M/1 Queue)
+
+```matlab
+spec.blocks(1) = struct('name','Arrivals','type','generator', ...
+    'parameters',struct('Period','2'), 'actions',struct());
+spec.blocks(2) = struct('name','Buffer','type','queue', ...
+    'parameters',struct('Capacity','50'), 'actions',struct());
+spec.blocks(3) = struct('name','Server','type','server', ...
+    'parameters',struct('ServiceTimeValue','1.5'), 'actions',struct());
+spec.blocks(4) = struct('name','Sink','type','terminator', ...
+    'parameters',struct(), 'actions',struct());
+
+spec.connections(1) = struct('from','Arrivals','from_port',1,'to','Buffer','to_port',1);
+spec.connections(2) = struct('from','Buffer','from_port',1,'to','Server','to_port',1);
+spec.connections(3) = struct('from','Server','from_port',1,'to','Sink','to_port',1);
+
+[mdl, meta] = simeventsBuilder(spec, 'mm1_queue');
+```
+
+### Example — Hybrid DES-Continuous (Tank Filling)
+
+```matlab
+% DES section
+spec.blocks(1) = struct('name','TankGen','type','generator', ...
+    'parameters',struct('Period','8'), 'actions',struct());
+spec.blocks(2) = struct('name','Queue','type','queue', ...
+    'parameters',struct('Capacity','10'), 'actions',struct());
+spec.blocks(3) = struct('name','FillStation','type','server', ...
+    'parameters',struct('ServiceTimeValue','15'), 'actions',struct());
+spec.blocks(4) = struct('name','Done','type','terminator', ...
+    'parameters',struct(), 'actions',struct());
+
+spec.connections(1) = struct('from','TankGen','from_port',1,'to','Queue','to_port',1);
+spec.connections(2) = struct('from','Queue','from_port',1,'to','FillStation','to_port',1);
+spec.connections(3) = struct('from','FillStation','from_port',1,'to','Done','to_port',1);
+
+% Data stores (shared state)
+spec.data_stores(1) = struct('name','TargetCapacity','initial_value','100');
+spec.data_stores(2) = struct('name','CurrentFill','initial_value','0');
+
+% Simulink Function (entity actions call this)
+spec.simulink_functions(1).name = 'startFilling';
+spec.simulink_functions(1).arguments = {'capacity'};
+spec.simulink_functions(1).returns = {'ok'};
+spec.simulink_functions(1).body(1) = struct('name','WriteTarget','type','DataStoreWrite', ...
+    'library','simulink/Signal Routing/Data Store Write', ...
+    'parameters',struct('DataStoreName','TargetCapacity'));
+spec.simulink_functions(1).body_wiring(1) = struct( ...
+    'from','arg:capacity','from_port',1,'to','WriteTarget','to_port',1);
+
+% Continuous dynamics
+spec.continuous_dynamics(1) = struct('name','FlowRate','type','constant', ...
+    'parameters',struct('Value','2'));
+spec.continuous_dynamics(2) = struct('name','Integrator','type','integrator', ...
+    'parameters',struct('InitialCondition','0'));
+spec.continuous_dynamics(3) = struct('name','Diff','type','sum', ...
+    'parameters',struct('Inputs','+-'));
+
+% Continuous wiring (DataStoreRead:/Write: syntax auto-creates blocks)
+spec.continuous_wiring(1) = struct('from','FlowRate','from_port',1,'to','Integrator','to_port',1);
+spec.continuous_wiring(2) = struct('from','Integrator','from_port',1,'to','DataStoreWrite:CurrentFill','to_port',1);
+spec.continuous_wiring(3) = struct('from','Integrator','from_port',1,'to','Diff','to_port',1);
+spec.continuous_wiring(4) = struct('from','DataStoreRead:TargetCapacity','from_port',1,'to','Diff','to_port',2);
+
+% Hit Crossing (continuous -> event bridge)
+spec.hit_crossings(1) = struct('name','Full','offset','0','direction','rising', ...
+    'source','Diff','source_port',1,'target','','target_port',[]);
+
+[mdl, meta] = simeventsBuilder(spec, 'tank_filling', 'StopTime', '100');
+% Model uses ode45 solver automatically in hybrid mode
 ```

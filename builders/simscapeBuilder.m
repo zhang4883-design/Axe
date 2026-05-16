@@ -75,7 +75,7 @@ function [mdl, meta, info] = simscapeBuilder(varargin)
 %     - Multi-domain: use spec.references array for one reference per domain
 %     - Parameter names are case-sensitive (often lowercase in Simscape blocks)
 %     - Solver Configuration connects to first reference node
-%     - ReturnWorkspaceOutputs='off' for ToWorkspace blocks to work
+%     - Signal logging via DataLogging on PS-SL converter outputs (access via simOut.logsout)
 %
 %   Example (single-domain RLC circuit — legacy format):
 %     spec.domain = 'electrical';
@@ -233,16 +233,15 @@ fprintf('simscapeBuilder: %d unique nodes: {%s}\n', numel(uniqueNodes), strjoin(
 add_block('nesl_utility/Solver Configuration', [modelName '/Solver_Configuration'], ...
     'Position', [50, 30, 150, 70]);
 
-% Create a Connection Label for each unique node
+% Connection Label strategy: Simscape Connection Labels only allow ONE physical
+% line per LConn port. To connect N blocks to the same node, we need N separate
+% Connection Label blocks that share the same 'label' string. Simscape treats
+% all labels with the same string as electrically equivalent (same node).
+%
+% We create labels on-the-fly via connectToNode() helper, using a counter
+% (labelCounter) to ensure unique block names.
+labelCounter = containers.Map('KeyType','char','ValueType','double');
 yLabel = 200;
-for i = 1:numel(uniqueNodes)
-    nodeName = uniqueNodes{i};
-    labelName = ['node_' matlab.lang.makeValidName(nodeName)];
-    add_block('nesl_utility/Connection Label', [modelName '/' labelName], ...
-        'Position', [50, yLabel, 120, yLabel+20]);
-    set_param([modelName '/' labelName], 'label', labelName);
-    yLabel = yLabel + 50;
-end
 
 % Add domain-specific references (one per spec.references entry)
 for r = 1:numel(spec.references)
@@ -261,24 +260,14 @@ for r = 1:numel(spec.references)
         'Position', [50, yLabel, 100, yLabel+40]);
     yLabel = yLabel + 60;
 
-    % Connect reference to its node
-    refLabel = ['node_' matlab.lang.makeValidName(ref.node)];
-    try
-        add_line(modelName, [refName '/LConn1'], [refLabel '/LConn1']);
-        fprintf('  Reference [%s] -> %s\n', ref.domain, refLabel);
-    catch ME
-        warnings{end+1} = sprintf('Reference %s->%s: %s', refName, refLabel, ME.message); %#ok<AGROW>
-    end
+    % Connect reference to its node via Connection Label
+    [labelCounter, yLabel] = connectToNode(modelName, refName, 'LConn1', ref.node, labelCounter, yLabel, warnings);
+    fprintf('  Reference [%s] -> node_%s\n', ref.domain, ref.node);
 end
 
 % Connect Solver Configuration to first reference node
-firstRefLabel = ['node_' matlab.lang.makeValidName(spec.references(1).node)];
-try
-    add_line(modelName, 'Solver_Configuration/RConn1', [firstRefLabel '/LConn1']);
-    fprintf('  Solver Configuration -> %s\n', firstRefLabel);
-catch ME
-    warnings{end+1} = sprintf('SolverConfig->%s: %s', firstRefLabel, ME.message); %#ok<AGROW>
-end
+[labelCounter, yLabel] = connectToNode(modelName, 'Solver_Configuration', 'RConn1', spec.references(1).node, labelCounter, yLabel, warnings);
+fprintf('  Solver Configuration -> node_%s\n', spec.references(1).node);
 
 %% Add components and wire to nodes
 compMeta = struct('name', {}, 'block_path', {}, 'nodes', {}, 'ports', {});
@@ -297,9 +286,9 @@ for i = 1:numel(spec.components)
 
     % Wire: dispatch between .ports (explicit) and .nodes (legacy 2-terminal)
     if isfield(comp, 'ports') && isstruct(comp.ports) && ~isempty(fieldnames(comp.ports))
-        wireByPorts(modelName, comp.name, comp.ports, warnings);
+        [labelCounter, yLabel] = wireByPorts(modelName, comp.name, comp.ports, labelCounter, yLabel, warnings);
     elseif isfield(comp, 'nodes') && ~isempty(comp.nodes)
-        wireTwoTerminal(modelName, comp.name, comp.nodes, warnings);
+        [labelCounter, yLabel] = wireTwoTerminal(modelName, comp.name, comp.nodes, labelCounter, yLabel, warnings);
     end
 
     compMeta(end+1).name = comp.name; %#ok<AGROW>
@@ -346,16 +335,16 @@ for i = 1:numel(spec.sources)
             portsToWire = rmfield(portsToWire, psInputPort);
         end
         if ~isempty(fieldnames(portsToWire))
-            wireByPorts(modelName, src.name, portsToWire, warnings);
+            [labelCounter, yLabel] = wireByPorts(modelName, src.name, portsToWire, labelCounter, yLabel, warnings);
         end
     elseif isfield(src, 'nodes') && ~isempty(src.nodes)
         % Legacy 2-terminal: LConn1=+, RConn1=-
         % For controlled sources, legacy .nodes maps to conserving terminals only:
         %   nodes{1} -> LConn1 (+ terminal), nodes{2} -> RConn2 (- terminal)
         if hasControlInput && numel(src.nodes) >= 2
-            wireControlledSourceLegacy(modelName, src.name, src.nodes, warnings);
+            [labelCounter, yLabel] = wireControlledSourceLegacy(modelName, src.name, src.nodes, labelCounter, yLabel, warnings);
         else
-            wireTwoTerminal(modelName, src.name, src.nodes, warnings);
+            [labelCounter, yLabel] = wireTwoTerminal(modelName, src.name, src.nodes, labelCounter, yLabel, warnings);
         end
     end
 
@@ -397,9 +386,9 @@ for i = 1:numel(spec.sensors)
 
     % Wire conserving (physical) ports
     if isfield(sen, 'ports') && isstruct(sen.ports) && ~isempty(fieldnames(sen.ports))
-        wireByPorts(modelName, sen.name, sen.ports, warnings);
+        [labelCounter, yLabel] = wireByPorts(modelName, sen.name, sen.ports, labelCounter, yLabel, warnings);
     elseif isfield(sen, 'nodes') && ~isempty(sen.nodes)
-        wireSensorLegacy(modelName, sen.name, sen.nodes, warnings);
+        [labelCounter, yLabel] = wireSensorLegacy(modelName, sen.name, sen.nodes, labelCounter, yLabel, warnings);
     end
 
     % Determine PS output ports and names
@@ -441,7 +430,7 @@ end
 %% Configure solver
 set_param(modelName, 'Solver', solverName);
 set_param(modelName, 'StopTime', stopTime);
-set_param(modelName, 'ReturnWorkspaceOutputs', 'off');  % Required for ToWorkspace
+set_param(modelName, 'SignalLogging', 'on');  % Consistent with odeBuilder
 
 %% Layout
 if doLayout
@@ -559,82 +548,78 @@ function allNodes = collectAllNodes(spec)
     end
 end
 
+%% ===== Local: Connect a block port to a named node via Connection Label =====
+function [labelCounter, yLabel] = connectToNode(modelName, blockName, portId, nodeName, labelCounter, yLabel, warnings)
+%CONNECTTONODE Wire blockName/portId to a Connection Label for nodeName.
+%   Creates a NEW Connection Label block each time (one label per connection).
+%   All labels for the same node share the same 'label' string, so Simscape
+%   treats them as the same physical node.
+    labelStr = ['node_' matlab.lang.makeValidName(nodeName)];
+
+    % Generate unique block name: node_<name>_1, node_<name>_2, ...
+    if labelCounter.isKey(labelStr)
+        cnt = labelCounter(labelStr) + 1;
+    else
+        cnt = 1;
+    end
+    labelCounter(labelStr) = cnt;
+
+    labelBlkName = sprintf('%s_%d', labelStr, cnt);
+    labelBlkPath = [modelName '/' labelBlkName];
+
+    try
+        add_block('nesl_utility/Connection Label', labelBlkPath, ...
+            'Position', [50, yLabel, 120, yLabel+20]);
+        set_param(labelBlkPath, 'label', labelStr);
+        yLabel = yLabel + 30;
+
+        add_line(modelName, [blockName '/' portId], [labelBlkName '/LConn1']);
+    catch ME
+        warnings{end+1} = sprintf('%s/%s->%s: %s', blockName, portId, labelStr, ME.message); %#ok<SETNU>
+    end
+end
+
 %% ===== Local: Wire controlled source legacy (LConn1=+, RConn2=-) =====
-function wireControlledSourceLegacy(modelName, blockName, nodes, warnings)
+function [labelCounter, yLabel] = wireControlledSourceLegacy(modelName, blockName, nodes, labelCounter, yLabel, warnings)
     % Controlled sources in R2025b: LConn1=+, RConn1=PS input, RConn2=-
     % Legacy .nodes = {'+_node', '-_node'} maps to LConn1 and RConn2 (skip RConn1)
     if numel(nodes) >= 1
-        plusLabel = ['node_' matlab.lang.makeValidName(nodes{1})];
-        try
-            add_line(modelName, [blockName '/LConn1'], [plusLabel '/LConn1']);
-        catch ME
-            warnings{end+1} = sprintf('%s/LConn1->%s: %s', blockName, plusLabel, ME.message); %#ok<SETNU>
-        end
+        [labelCounter, yLabel] = connectToNode(modelName, blockName, 'LConn1', nodes{1}, labelCounter, yLabel, warnings);
     end
     if numel(nodes) >= 2
-        minusLabel = ['node_' matlab.lang.makeValidName(nodes{2})];
-        try
-            add_line(modelName, [blockName '/RConn2'], [minusLabel '/LConn1']);
-        catch ME
-            warnings{end+1} = sprintf('%s/RConn2->%s: %s', blockName, minusLabel, ME.message); %#ok<SETNU>
-        end
+        [labelCounter, yLabel] = connectToNode(modelName, blockName, 'RConn2', nodes{2}, labelCounter, yLabel, warnings);
     end
 end
 
 %% ===== Local: Wire by explicit port mapping =====
-function wireByPorts(modelName, blockName, ports, warnings)
+function [labelCounter, yLabel] = wireByPorts(modelName, blockName, ports, labelCounter, yLabel, warnings)
     portNames = fieldnames(ports);
     for k = 1:numel(portNames)
         portId = portNames{k};       % e.g., 'LConn1'
         nodeName = ports.(portId);   % e.g., 'elec_in'
-        nodeLabel = ['node_' matlab.lang.makeValidName(nodeName)];
-        try
-            add_line(modelName, [blockName '/' portId], [nodeLabel '/LConn1']);
-        catch ME
-            warnings{end+1} = sprintf('%s/%s->%s: %s', blockName, portId, nodeLabel, ME.message); %#ok<SETNU>
-        end
+        [labelCounter, yLabel] = connectToNode(modelName, blockName, portId, nodeName, labelCounter, yLabel, warnings);
     end
 end
 
 %% ===== Local: Wire two-terminal element (legacy) =====
-function wireTwoTerminal(modelName, blockName, nodes, warnings)
+function [labelCounter, yLabel] = wireTwoTerminal(modelName, blockName, nodes, labelCounter, yLabel, warnings)
     % Two-terminal elements: LConn1=+ terminal, RConn1=- terminal
     if numel(nodes) >= 1
-        plusLabel = ['node_' matlab.lang.makeValidName(nodes{1})];
-        try
-            add_line(modelName, [blockName '/LConn1'], [plusLabel '/LConn1']);
-        catch ME
-            warnings{end+1} = sprintf('%s/LConn1->%s: %s', blockName, plusLabel, ME.message); %#ok<SETNU>
-        end
+        [labelCounter, yLabel] = connectToNode(modelName, blockName, 'LConn1', nodes{1}, labelCounter, yLabel, warnings);
     end
     if numel(nodes) >= 2
-        minusLabel = ['node_' matlab.lang.makeValidName(nodes{2})];
-        try
-            add_line(modelName, [blockName '/RConn1'], [minusLabel '/LConn1']);
-        catch ME
-            warnings{end+1} = sprintf('%s/RConn1->%s: %s', blockName, minusLabel, ME.message); %#ok<SETNU>
-        end
+        [labelCounter, yLabel] = connectToNode(modelName, blockName, 'RConn1', nodes{2}, labelCounter, yLabel, warnings);
     end
 end
 
 %% ===== Local: Wire sensor legacy (LConn1=+, RConn2=-) =====
-function wireSensorLegacy(modelName, sensorName, nodes, warnings)
+function [labelCounter, yLabel] = wireSensorLegacy(modelName, sensorName, nodes, labelCounter, yLabel, warnings)
     % Sensors (legacy): LConn1=+ terminal, RConn1=PS measurement, RConn2=- terminal
     if numel(nodes) >= 1
-        plusLabel = ['node_' matlab.lang.makeValidName(nodes{1})];
-        try
-            add_line(modelName, [sensorName '/LConn1'], [plusLabel '/LConn1']);
-        catch ME
-            warnings{end+1} = sprintf('%s/LConn1->%s: %s', sensorName, plusLabel, ME.message); %#ok<SETNU>
-        end
+        [labelCounter, yLabel] = connectToNode(modelName, sensorName, 'LConn1', nodes{1}, labelCounter, yLabel, warnings);
     end
     if numel(nodes) >= 2
-        minusLabel = ['node_' matlab.lang.makeValidName(nodes{2})];
-        try
-            add_line(modelName, [sensorName '/RConn2'], [minusLabel '/LConn1']);
-        catch ME
-            warnings{end+1} = sprintf('%s/RConn2->%s: %s', sensorName, minusLabel, ME.message); %#ok<SETNU>
-        end
+        [labelCounter, yLabel] = connectToNode(modelName, sensorName, 'RConn2', nodes{2}, labelCounter, yLabel, warnings);
     end
 end
 
@@ -650,24 +635,19 @@ function createPSOutput(modelName, sensorName, psPort, outputName, doLogging, yP
         warnings{end+1} = sprintf('%s/%s->%s: %s', sensorName, psPort, convName, ME.message); %#ok<SETNU>
     end
 
-    % Add logging (ToWorkspace)
-    if doLogging
-        logName = [outputName '_log'];
-        add_block('simulink/Sinks/To Workspace', [modelName '/' logName], ...
-            'Position', [730, yPos+10, 810, yPos+40], ...
-            'VariableName', [outputName '_log'], 'SaveFormat', 'Timeseries');
-        try
-            add_line(modelName, [convName '/1'], [logName '/1'], 'autorouting', 'smart');
-        catch ME
-            warnings{end+1} = sprintf('%s log wiring: %s', outputName, ME.message); %#ok<SETNU>
-        end
-    end
-
     % Add Outport
     add_block('simulink/Sinks/Out1', [modelName '/' outputName], ...
         'Position', [730, yPos+50, 760, yPos+70]);
     try
-        add_line(modelName, [convName '/1'], [outputName '/1'], 'autorouting', 'smart');
+        lineH = add_line(modelName, [convName '/1'], [outputName '/1'], 'autorouting', 'smart');
+        % Enable signal logging on the converter output (consistent with odeBuilder)
+        if doLogging
+            convBlk = [modelName '/' convName];
+            convPH = get_param(convBlk, 'PortHandles');
+            set_param(convPH.Outport(1), 'DataLogging', 'on');
+            set_param(convPH.Outport(1), 'DataLoggingName', outputName);
+            set_param(convPH.Outport(1), 'DataLoggingNameMode', 'Custom');
+        end
     catch ME
         warnings{end+1} = sprintf('%s outport wiring: %s', outputName, ME.message); %#ok<SETNU>
     end
@@ -740,24 +720,22 @@ function connPorts = addConnectionPorts(modelName, spec, exposePorts, warnings)
         nodeName = nodesToExpose{i};
         nodeLabel = ['node_' matlab.lang.makeValidName(nodeName)];
 
-        % Check if the Connection Label exists in the model
-        existingLabels = find_system(modelName, 'SearchDepth', 1, ...
-            'BlockType', 'ConnectionLabel', 'Name', nodeLabel);
-        if isempty(existingLabels)
-            warnings{end+1} = sprintf('Cannot expose node "%s": no label found', nodeName); %#ok<SETNU>
-            continue;
-        end
-
+        % For the Connection Port, create a new Connection Label with the same
+        % label string and wire the port to it (same one-label-per-connection pattern)
         portIdx = portIdx + 1;
         portName = ['Port_' matlab.lang.makeValidName(nodeName)];
         portPath = [modelName '/' portName];
+        portLabelName = [nodeLabel '_port'];
 
         try
             add_block('nesl_utility/Connection Port', portPath, ...
                 'Position', [50, yBase + portIdx*50, 80, yBase + portIdx*50 + 20], ...
                 'Side', 'Left');
-            % Wire to the node label
-            add_line(modelName, [portName '/RConn1'], [nodeLabel '/LConn1']);
+            % Add a Connection Label for the port and wire to it
+            add_block('nesl_utility/Connection Label', [modelName '/' portLabelName], ...
+                'Position', [100, yBase + portIdx*50, 170, yBase + portIdx*50 + 20]);
+            set_param([modelName '/' portLabelName], 'label', nodeLabel);
+            add_line(modelName, [portName '/RConn1'], [portLabelName '/LConn1']);
             connPorts{end+1} = struct('name', portName, 'node', nodeName, ...
                 'port_id', sprintf('LConn%d', portIdx)); %#ok<AGROW>
         catch ME

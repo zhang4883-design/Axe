@@ -216,6 +216,8 @@ function stereotypeName = builderToStereotype(builder)
         case 'simscapeBuilder',     stereotypeName = 'SimscapeComponent';
         case 'blocksetBuilder',     stereotypeName = 'BlocksetComponent';
         case 'lookupTableBuilder',  stereotypeName = 'LookupComponent';
+        case 'stateflowBuilder',    stereotypeName = 'CpsComponent';  % reuse CPS stereotype for FSMs
+        case 'simeventsBuilder',    stereotypeName = 'BlocksetComponent';  % reuse Blockset for DES
         otherwise,                  stereotypeName = '';
     end
 end
@@ -276,32 +278,55 @@ end
 
 function [inputNames, outputNames] = extractPortNames(comp)
 %EXTRACTPORTNAMES Get input/output port names from component spec.
+%   Accepts multiple conventions so the LLM uses ONE interface format:
+%     1. buildInterface struct array: comp.interface.inputs(i).name (preferred)
+%     2. Legacy cell array: comp.interface.externalInputs (backwards-compat)
+%     3. Spec fields: comp.spec.inputNames, comp.spec.outputNames
+%     4. IC-derived: fieldnames(comp.spec.ic) as outputs (odeBuilder)
     inputNames = {};
     outputNames = {};
 
-    % From interface spec (preferred)
-    if isfield(comp, 'interface')
-        if isfield(comp.interface, 'externalInputs')
-            inputNames = comp.interface.externalInputs;
+    if isfield(comp, 'interface') && ~isempty(comp.interface)
+        iface = comp.interface;
+
+        % Format 1: buildInterface struct array (.inputs/.outputs with .name field)
+        if isfield(iface, 'inputs') && isstruct(iface.inputs) && ~isempty(iface.inputs)
+            if isfield(iface.inputs, 'name')
+                inputNames = {iface.inputs.name};
+            end
         end
-        if isfield(comp.interface, 'externalOutputs')
-            outputNames = comp.interface.externalOutputs;
+        if isfield(iface, 'outputs') && isstruct(iface.outputs) && ~isempty(iface.outputs)
+            if isfield(iface.outputs, 'name')
+                outputNames = {iface.outputs.name};
+            end
+        end
+
+        % Format 2: legacy cell arrays (externalInputs/externalOutputs)
+        if isempty(inputNames) && isfield(iface, 'externalInputs')
+            inputNames = iface.externalInputs;
+        end
+        if isempty(outputNames) && isfield(iface, 'externalOutputs')
+            outputNames = iface.externalOutputs;
         end
     end
 
-    % From spec fields (fallback)
-    if isempty(inputNames) && isfield(comp.spec, 'inputNames')
-        inputNames = comp.spec.inputNames;
+    % Format 3: from spec fields (fallback)
+    if isempty(inputNames) && isfield(comp, 'spec')
+        if isfield(comp.spec, 'inputNames')
+            inputNames = comp.spec.inputNames;
+        end
     end
-    if isempty(outputNames) && isfield(comp.spec, 'outputName')
-        outputNames = {comp.spec.outputName};
-    end
-    if isempty(outputNames) && isfield(comp.spec, 'outputNames')
-        outputNames = comp.spec.outputNames;
+    if isempty(outputNames) && isfield(comp, 'spec')
+        if isfield(comp.spec, 'outputName')
+            outputNames = {comp.spec.outputName};
+        end
+        if isempty(outputNames) && isfield(comp.spec, 'outputNames')
+            outputNames = comp.spec.outputNames;
+        end
     end
 
-    % From IC (states become outputs for ODE builders)
-    if isempty(outputNames) && isfield(comp.spec, 'ic')
+    % Format 4: from IC (states become outputs for ODE builders)
+    if isempty(outputNames) && isfield(comp, 'spec') && isfield(comp.spec, 'ic')
         outputNames = fieldnames(comp.spec.ic)';
     end
 end

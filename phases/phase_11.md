@@ -62,7 +62,7 @@ Otherwise, skip directly to 11b with the spec's decomposition.
 
 **Count the subsystem blocks in the paper's diagram.** If the paper shows 4 subsystems, create 4 subsystems — not 3, not 5. Each distinct labeled block in the paper's figure becomes its own `createSubsystem` call. Do NOT merge blocks that the paper shows as separate just because they have few equations — a single-equation torque subsystem is correct if the paper shows it separately.
 
-**Example (induction motor, paper shows Fig 6 with labeled blocks):** If Fig 6 shows `lamdaDS`, `lamdaQS`, `lamdaDR`, `lamdaQR` blocks (flux dynamics), plus `ids1`, `iqs1`, `idr1`, `iqr1` blocks (current algebra), plus `Te1` block (torque), plus `wr1` block (mechanical) — that's 4 physical groupings, not 3.
+**Example:** If the paper's block diagram shows 4 distinct labeled blocks (e.g., "State Group A", "Algebraic Bridge", "Coupling Term", "Mechanical Dynamics"), create 4 subsystems — not 3 by merging the small ones, not 5 by splitting the large one.
 
 **Gate check (print before proceeding):**
 ```
@@ -109,7 +109,7 @@ Use these general principles (in priority order):
 - The paper's block diagram shows them as separate labeled blocks (this alone is decisive)
 - Merging would create a subsystem with >8 equations
 - The user has expressed a preference for the separated structure
-- The subsystems represent physically distinct devices (e.g., motor vs. load, inverter vs. plant)
+- The subsystems represent physically distinct devices (e.g., actuator vs. plant, controller vs. process)
 - The signals between them represent physical quantities (currents, torques, velocities)
 
 **Default: do NOT merge.** More subsystems matching the paper is always safer than fewer subsystems that are "cleaner" by wire-count metrics.

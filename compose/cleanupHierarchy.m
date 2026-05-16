@@ -238,6 +238,8 @@ for s = 1:numel(allSubs)
 end
 
 % --- Step 7: Remove all disconnected (ghost) lines ---
+% IMPORTANT: Skip physical connection lines (Simscape). Deleting them breaks
+% the physical network even if they appear "disconnected" to Simulink.
 fprintf('\n--- Step 7: Remove ghost lines ---\n');
 allLines = find_system(mdl, 'FindAll', 'on', 'Type', 'line');
 nGhost = 0;
@@ -246,8 +248,28 @@ for li = 1:numel(allLines)
         src = get_param(allLines(li), 'SrcPortHandle');
         dst = get_param(allLines(li), 'DstPortHandle');
         if src == -1 || all(dst == -1)
-            delete_line(allLines(li));
-            nGhost = nGhost + 1;
+            % Guard: skip physical connection lines (LConn/RConn ports)
+            isPhysical = false;
+            if src ~= -1
+                portType = get_param(src, 'PortType');
+                if contains(portType, 'connection', 'IgnoreCase', true)
+                    isPhysical = true;
+                end
+            end
+            if ~isPhysical && any(dst ~= -1)
+                for di = 1:numel(dst)
+                    if dst(di) ~= -1
+                        portType = get_param(dst(di), 'PortType');
+                        if contains(portType, 'connection', 'IgnoreCase', true)
+                            isPhysical = true; break;
+                        end
+                    end
+                end
+            end
+            if ~isPhysical
+                delete_line(allLines(li));
+                nGhost = nGhost + 1;
+            end
         end
     catch  % line handle may already be invalid
     end

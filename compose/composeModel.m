@@ -615,10 +615,16 @@ function materializePorts(subsysPath, iface, warnings)
 %   Handles different builder patterns:
 %     - odeBuilder: inputs are Constant blocks (replace with Inport),
 %                   outputs are Integrators (tap output and wire to Outport)
+%     - blocksetBuilder: contains a SubSystem block (e.g., PID Controller)
+%                        inputs wire to that block's inports, outputs from its outports
 %     - lookupTableBuilder: lookup block has indexed inports/outports
 %                           (add Inport/Outport and wire to lookup block)
 %     - simscapeBuilder: already has Outport blocks from PS2SL conversion
 %                        (just verify they exist)
+%
+%   Uses the optional 'internal_name' field on interface ports to resolve
+%   naming mismatches between LLM-chosen interface names and builder's
+%   internal block names (e.g., interface 'Ft_drive' maps to odeBuilder's 'Ft' Constant).
 
     %% Check existing ports
     existingIn = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'Inport');
@@ -628,6 +634,13 @@ function materializePorts(subsysPath, iface, warnings)
     for ip = 1:numel(iface.inputs)
         portName = iface.inputs(ip).name;
         portIdx = ip;  % sequential
+
+        % Resolve internal name (builder's actual block name)
+        if isfield(iface.inputs, 'internal_name') && ~isempty(iface.inputs(ip).internal_name)
+            internalName = iface.inputs(ip).internal_name;
+        else
+            internalName = portName;
+        end
 
         % Check if Inport already exists with this name
         alreadyExists = false;
@@ -639,11 +652,18 @@ function materializePorts(subsysPath, iface, warnings)
         end
         if alreadyExists, continue; end
 
-        % For odeBuilder: find Constant block with this name, replace with Inport
-        constBlks = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'Constant', 'Name', portName);
+        % Strategy 1: Find Constant block by internal name (odeBuilder pattern)
+        constBlks = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'Constant', 'Name', internalName);
         if isempty(constBlks)
-            % Try with '1' suffix (odeBuilder naming)
-            constBlks = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'Constant', 'Name', [portName '1']);
+            % Try with '1' suffix (odeBuilder naming convention)
+            constBlks = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'Constant', 'Name', [internalName '1']);
+        end
+        if isempty(constBlks) && ~strcmp(internalName, portName)
+            % Also try the interface name itself as fallback
+            constBlks = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'Constant', 'Name', portName);
+            if isempty(constBlks)
+                constBlks = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'Constant', 'Name', [portName '1']);
+            end
         end
 
         if ~isempty(constBlks)
@@ -678,42 +698,80 @@ function materializePorts(subsysPath, iface, warnings)
                     end
                 end
             end
-        else
-            % Add Inport block
-            inPath = [subsysPath '/' portName];
-            add_block('simulink/Sources/In1', inPath, ...
-                'Position', [50, 50+ip*60, 80, 64+ip*60]);
-            set_param(inPath, 'Port', num2str(portIdx));
+            continue;
+        end
 
-            % For odeBuilder_cps: wire Inport to chart's input port
-            % The chart block has unconnected input ports from Stateflow Input data.
-            sfChartBlks = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'SubSystem');
-            chartWired = false;
-            for sci = 1:numel(sfChartBlks)
-                try
-                    sfType = get_param(sfChartBlks{sci}, 'SFBlockType');
-                    if strcmp(sfType, 'Chart')
-                        chartName = get_param(sfChartBlks{sci}, 'Name');
-                        chartPH = get_param(sfChartBlks{sci}, 'PortHandles');
-                        if portIdx <= numel(chartPH.Inport)
-                            add_line(subsysPath, [portName '/1'], ...
-                                sprintf('%s/%d', chartName, portIdx), 'autorouting', 'smart');
-                            chartWired = true;
-                        end
-                        break;
+        % Add Inport block (no matching Constant found)
+        inPath = [subsysPath '/' portName];
+        add_block('simulink/Sources/In1', inPath, ...
+            'Position', [50, 50+ip*60, 80, 64+ip*60]);
+        set_param(inPath, 'Port', num2str(portIdx));
+
+        % Strategy 2: Wire Inport to Stateflow Chart (odeBuilder_cps)
+        sfChartBlks = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'SubSystem');
+        chartWired = false;
+        for sci = 1:numel(sfChartBlks)
+            try
+                sfType = get_param(sfChartBlks{sci}, 'SFBlockType');
+                if strcmp(sfType, 'Chart')
+                    chartName = get_param(sfChartBlks{sci}, 'Name');
+                    chartPH = get_param(sfChartBlks{sci}, 'PortHandles');
+                    if portIdx <= numel(chartPH.Inport)
+                        add_line(subsysPath, [portName '/1'], ...
+                            sprintf('%s/%d', chartName, portIdx), 'autorouting', 'smart');
+                        chartWired = true;
                     end
-                catch
+                    break;
+                end
+            catch
+            end
+        end
+        if chartWired, continue; end
+
+        % Strategy 3: Wire to lookup block input (lookupTableBuilder)
+        lutBlks = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'Lookup_n-D');
+        if ~isempty(lutBlks)
+            lutName = get_param(lutBlks{1}, 'Name');
+            try
+                add_line(subsysPath, [portName '/1'], ...
+                    sprintf('%s/%d', lutName, ip), 'autorouting', 'smart');
+            catch
+            end
+            continue;
+        end
+
+        % Strategy 4: Wire to generic SubSystem block (blocksetBuilder)
+        % blocksetBuilder creates a model with a single SubSystem block inside.
+        % Find it by internal_name or as the sole SubSystem in the component.
+        subBlks = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'SubSystem');
+        % Exclude subsystems that are the subsysPath itself
+        subBlks = subBlks(~strcmp(subBlks, subsysPath));
+        targetSub = '';
+        if ~isempty(internalName)
+            % Find by internal name
+            for si = 1:numel(subBlks)
+                if strcmp(get_param(subBlks{si}, 'Name'), internalName)
+                    targetSub = subBlks{si};
+                    break;
                 end
             end
-
-            % For lookupTableBuilder: wire to lookup block input
-            if ~chartWired
-                lutBlks = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'Lookup_n-D');
-                if ~isempty(lutBlks) && ip <= numel(iface.inputs)
-                    lutName = get_param(lutBlks{1}, 'Name');
+        end
+        if isempty(targetSub) && numel(subBlks) == 1
+            % Only one SubSystem inside — must be the blocksetBuilder's block
+            targetSub = subBlks{1};
+        end
+        if ~isempty(targetSub)
+            targetName = get_param(targetSub, 'Name');
+            targetPH = get_param(targetSub, 'PortHandles');
+            % Find first unconnected inport on the target, or use portIdx
+            targetPortIdx = min(portIdx, numel(targetPH.Inport));
+            if targetPortIdx > 0
+                % Check if this port is already connected
+                existLine = get_param(targetPH.Inport(targetPortIdx), 'Line');
+                if existLine == -1
                     try
                         add_line(subsysPath, [portName '/1'], ...
-                            sprintf('%s/%d', lutName, ip), 'autorouting', 'smart');
+                            sprintf('%s/%d', targetName, targetPortIdx), 'autorouting', 'smart');
                     catch
                     end
                 end
@@ -726,6 +784,13 @@ function materializePorts(subsysPath, iface, warnings)
         portName = iface.outputs(op).name;
         portIdx = op;
 
+        % Resolve internal name
+        if isfield(iface.outputs, 'internal_name') && ~isempty(iface.outputs(op).internal_name)
+            internalName = iface.outputs(op).internal_name;
+        else
+            internalName = portName;
+        end
+
         % Check if Outport already exists with this name
         alreadyExists = false;
         for e = 1:numel(existingOut)
@@ -736,31 +801,35 @@ function materializePorts(subsysPath, iface, warnings)
         end
         if alreadyExists, continue; end
 
-        % For odeBuilder: find Integrator with this name, tap its output
-        % odeBuilder appends '1' to state names (e.g., V1 -> V11), so also
-        % try with the '1' suffix appended.
-        intBlks = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'Integrator', 'Name', portName);
+        % Strategy 1: Find Integrator by internal name (odeBuilder)
+        intBlks = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'Integrator', 'Name', internalName);
         if isempty(intBlks)
-            intBlks = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'Integrator', 'Name', [portName '1']);
+            intBlks = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'Integrator', 'Name', [internalName '1']);
+        end
+        if isempty(intBlks) && ~strcmp(internalName, portName)
+            % Fallback: try interface name
+            intBlks = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'Integrator', 'Name', portName);
+            if isempty(intBlks)
+                intBlks = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'Integrator', 'Name', [portName '1']);
+            end
         end
         if ~isempty(intBlks)
             intPath = intBlks{1};
             intPH = get_param(intPath, 'PortHandles');
             intPos = get_param(intPath, 'Position');
 
-            % Add Outport to the right of the integrator (use _out suffix to avoid name collision)
+            % Add Outport to the right of the integrator
             outBlkName = [portName '_out'];
             outPath = [subsysPath '/' outBlkName];
             add_block('simulink/Sinks/Out1', outPath, ...
                 'Position', [intPos(3)+60, intPos(2), intPos(3)+90, intPos(4)]);
             set_param(outPath, 'Port', num2str(portIdx));
 
-            % Wire from integrator output
+            % Wire from integrator output (branch if already connected)
             outPH = get_param(outPath, 'PortHandles');
             try
                 add_line(subsysPath, intPH.Outport(1), outPH.Inport(1));
             catch
-                % May already have a line from integrator; branch it
                 try
                     add_line(subsysPath, intPH.Outport(1), outPH.Inport(1), 'autorouting', 'smart');
                 catch
@@ -769,12 +838,13 @@ function materializePorts(subsysPath, iface, warnings)
             continue;
         end
 
-        % For simscapeBuilder: output is already a ToWorkspace/Outport pattern
-        % Check if there's a matching output signal name
+        % Strategy 2: Find ToWorkspace with matching name (simscapeBuilder)
         twBlks = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'ToWorkspace');
+        twFound = false;
         for tw = 1:numel(twBlks)
             twName = get_param(twBlks{tw}, 'VariableName');
-            if contains(twName, portName)
+            if strcmp(twName, portName) || strcmp(twName, internalName) || ...
+               contains(twName, portName) || contains(twName, internalName)
                 % Find the source of this ToWorkspace and branch to an Outport
                 twPH = get_param(twBlks{tw}, 'PortHandles');
                 lh = get_param(twPH.Inport(1), 'Line');
@@ -790,29 +860,61 @@ function materializePorts(subsysPath, iface, warnings)
                             add_line(subsysPath, srcPort, outPH.Inport(1), 'autorouting', 'smart');
                         catch
                         end
+                        twFound = true;
                     end
                 end
                 break;
             end
         end
+        if twFound, continue; end
 
-        % For lookupTableBuilder: wire lookup output to Outport
-        if isempty(intBlks)
-            lutBlks = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'Lookup_n-D');
-            if ~isempty(lutBlks)
-                % Check if outport already added
-                outCheck = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'Outport', 'Name', portName);
-                if isempty(outCheck)
-                    lutName = get_param(lutBlks{1}, 'Name');
-                    outPath = [subsysPath '/' portName];
-                    add_block('simulink/Sinks/Out1', outPath, ...
-                        'Position', [400, 50+op*60, 430, 64+op*60]);
-                    set_param(outPath, 'Port', num2str(portIdx));
-                    try
-                        add_line(subsysPath, sprintf('%s/1', lutName), ...
-                            [portName '/1'], 'autorouting', 'smart');
-                    catch
-                    end
+        % Strategy 3: Wire from lookup block output (lookupTableBuilder)
+        lutBlks = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'Lookup_n-D');
+        if ~isempty(lutBlks)
+            outCheck = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'Outport', 'Name', portName);
+            if isempty(outCheck)
+                lutName = get_param(lutBlks{1}, 'Name');
+                outPath = [subsysPath '/' portName];
+                add_block('simulink/Sinks/Out1', outPath, ...
+                    'Position', [400, 50+op*60, 430, 64+op*60]);
+                set_param(outPath, 'Port', num2str(portIdx));
+                try
+                    add_line(subsysPath, sprintf('%s/1', lutName), ...
+                        [portName '/1'], 'autorouting', 'smart');
+                catch
+                end
+            end
+            continue;
+        end
+
+        % Strategy 4: Wire from generic SubSystem output (blocksetBuilder)
+        subBlks = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'SubSystem');
+        subBlks = subBlks(~strcmp(subBlks, subsysPath));
+        targetSub = '';
+        if ~isempty(internalName)
+            for si = 1:numel(subBlks)
+                if strcmp(get_param(subBlks{si}, 'Name'), internalName)
+                    targetSub = subBlks{si};
+                    break;
+                end
+            end
+        end
+        if isempty(targetSub) && numel(subBlks) == 1
+            targetSub = subBlks{1};
+        end
+        if ~isempty(targetSub)
+            targetName = get_param(targetSub, 'Name');
+            targetPH = get_param(targetSub, 'PortHandles');
+            targetPortIdx = min(portIdx, numel(targetPH.Outport));
+            if targetPortIdx > 0
+                outPath = [subsysPath '/' portName];
+                add_block('simulink/Sinks/Out1', outPath, ...
+                    'Position', [400, 50+op*60, 430, 64+op*60]);
+                set_param(outPath, 'Port', num2str(portIdx));
+                outPH = get_param(outPath, 'PortHandles');
+                try
+                    add_line(subsysPath, targetPH.Outport(targetPortIdx), outPH.Inport(1), 'autorouting', 'smart');
+                catch
                 end
             end
         end

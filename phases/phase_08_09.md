@@ -37,7 +37,7 @@
 3. Move on to the next component
 4. The validation report (Phase 12) will note the incomplete component
 
-**What counts as one component?** A single logical functional block: `Inverter_dq`, `Transform_abc_to_dq`, `PID_heading`, `Sat_rudder`. If a complex feature needs sub-blocks (e.g., an inverter needs both a Park transform and a PWM generator), treat it as one component.
+**What counts as one component?** A single logical functional block: `PID_speed`, `Sat_output`, `Transform_coordinates`, `Feedforward_gain`. If a complex feature needs sub-blocks (e.g., a controller needs both a filter and a limiter), treat it as one component.
 
 **What counts as an attempt:** Any modify-simulate-check cycle. Changing a single parameter is an attempt. Restructuring the entire block is an attempt. Keep an explicit count.
 
@@ -142,7 +142,7 @@ blocks(k).params = struct('VariableDelayType','Variable transport delay','Maximu
 
 1. **Waveform data in InitFcn, not inline.** Time-varying signals defined as `timeseries` in InitFcn.
 2. **MATLAB Function block code from the math.** Write transform equations directly from the source.
-3. **Block naming: `<function>_<signal>`.** E.g., `Sat_rudder`, `Step_TL`, `Transform_abc_to_dq`.
+3. **Block naming: `<function>_<signal>`.** E.g., `Sat_output`, `Step_load`, `PID_speed`.
 4. **Wiring order: signal-flow order** (left-to-right, upstream before downstream).
 
 ### 8c: Add all programmatic blocks in ONE MATLAB call
@@ -152,11 +152,11 @@ blocks(k).params = struct('VariableDelayType','Variable transport delay','Maximu
 **Preferred: Use `addProgrammaticBlocks` helper:**
 ```matlab
 mdl = 'hierarchical_model_name';
-blocks(1).name = 'Inverter_dq';
+blocks(1).name = '<BlockName>';
 blocks(1).type = 'MATLABFunction';
-blocks(1).code = sprintf('function [vds, vqs] = Inverter_dq(thetaE, Vi)\n...');
+blocks(1).code = sprintf('function [y1, y2] = <BlockName>(u1, u2)\n...');
 blocks(1).inputs(1) = struct('signal','t','source','clock','port',1);  % auto-creates Clock
-blocks(1).inputs(2) = struct('signal','Vi','source','constant','port',2);  % auto-creates Constant
+blocks(1).inputs(2) = struct('signal','<param>','source','constant','port',2);  % auto-creates Constant
 blocks(1).outputs(1) = struct('port',1,'target','replace_constant:FluxLinkages/vds','target_port',1);
 nAdded = addProgrammaticBlocks(mdl, blocks);
 save_system(mdl);
@@ -266,12 +266,11 @@ Simulink.BlockDiagram.routeLine(lines);
 For each feedback loop in the system, trace the complete signal path and document the sign at each step:
 
 ```
-Heading controller sign chain:
-  psi_cmd > psi  ->  positive error
-  -> positive delta (rudder command)
-  -> b2*delta (b2 is negative) -> rpri decreases
-  -> with negation: r = -rpri*U/L -> positive r
-  -> psi increases (dot_psi = r) -> psi approaches psi_cmd
+<Controller> sign chain:
+  ref > measured  ->  positive error
+  -> positive control signal
+  -> plant gain * control (gain sign?) -> state changes
+  -> state feeds back to measurement -> approaches ref
   -> error decreases -> NEGATIVE FEEDBACK (checkmark)
 ```
 
@@ -281,9 +280,9 @@ If the chain doesn't close as negative feedback, there's a sign error somewhere.
 
 Close ONE loop at a time and verify stability after each:
 
-1. Close the innermost/fastest loop first (e.g., rudder plant)
+1. Close the innermost/fastest loop first (e.g., inner plant dynamics)
 2. Simulate -- does it stabilize?
-3. Close the next loop (e.g., heading controller)
+3. Close the next loop (e.g., outer controller)
 4. Simulate -- still stable?
 5. Continue outward to the slowest loops
 

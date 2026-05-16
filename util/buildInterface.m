@@ -13,14 +13,18 @@ function iface = buildInterface(name, builder, modelName, ports)
 %     modelName - string, Simulink model name containing the component
 %     ports     - struct with fields:
 %       .inputs     - (optional) struct array of input port descriptors:
-%           .name       - signal name (e.g., 'Fx_tire')
-%           .type       - 'signal' (Simulink) or 'conserving' (Simscape physical)
-%           .unit       - string (e.g., 'N', 'V', 'm/s')
-%           .port_index - integer, port number on the block/subsystem
-%           .domain     - (conserving only) 'electrical', 'translational', 'rotational', 'thermal', 'hydraulic'
-%           .port_id    - (conserving only) 'LConn1', 'RConn2', etc.
+%           .name          - signal name (e.g., 'Fx_tire')
+%           .type          - 'signal' (Simulink) or 'conserving' (Simscape physical)
+%           .unit          - string (e.g., 'N', 'V', 'm/s')
+%           .port_index    - integer, port number on the block/subsystem
+%           .domain        - (conserving only) 'electrical', 'translational', 'rotational', 'thermal', 'hydraulic'
+%           .port_id       - (conserving only) 'LConn1', 'RConn2', etc.
+%           .internal_name - (optional) builder's actual block name inside the model
+%                            For odeBuilder: the Constant block name (e.g., 'Ft' when interface name is 'Ft_drive')
+%                            For blocksetBuilder: the SubSystem block name (e.g., 'PID Controller')
+%                            If empty, materializePorts uses .name for block search.
 %       .outputs    - (optional) struct array of output port descriptors:
-%           (same fields as inputs)
+%           (same fields as inputs, internal_name maps to Integrator/Outport block name)
 %       .conserving - (optional) struct array of exposed conserving ports:
 %           .name       - port label (e.g., 'elec_pos', 'mech_shaft')
 %           .domain     - physical domain string
@@ -37,11 +41,13 @@ function iface = buildInterface(name, builder, modelName, ports)
 %       .conserving - struct array (physical conserving ports)
 %       .timestamp  - when this interface was created
 %
-%   Example (odeBuilder component):
-%     ports.inputs = struct('name',{'Fx','Fy'}, 'type',{'signal','signal'}, ...
-%         'unit',{'N','N'}, 'port_index',{1,2}, 'domain',{'',''}, 'port_id',{'',''});
-%     ports.outputs = struct('name',{'vx','vy','r'}, 'type',{'signal','signal','signal'}, ...
-%         'unit',{'m/s','m/s','rad/s'}, 'port_index',{1,2,3}, 'domain',{'','',''}, 'port_id',{'','',''});
+%   Example (odeBuilder component with internal_name mapping):
+%     ports.inputs = struct('name',{'Ft_drive','Fb_brake'}, 'type',{'signal','signal'}, ...
+%         'unit',{'N','N'}, 'port_index',{1,2}, 'domain',{'',''}, 'port_id',{'',''}, ...
+%         'internal_name',{'Ft','Fb'});  % odeBuilder's Constant block names
+%     ports.outputs = struct('name',{'velocity','position'}, 'type',{'signal','signal'}, ...
+%         'unit',{'m/s','m'}, 'port_index',{1,2}, 'domain',{'',''}, 'port_id',{'',''}, ...
+%         'internal_name',{'v','x'});    % odeBuilder's Integrator block names
 %     iface = buildInterface('VehicleBody', 'odeBuilder', 'body_mdl', ports);
 %
 %   Example (simscapeBuilder component with conserving ports exposed):
@@ -99,7 +105,8 @@ function arr = normalizePortArray(raw, direction)
     nPorts = numel(raw);
     arr = struct('name',cell(1,nPorts), 'type',cell(1,nPorts), ...
         'unit',cell(1,nPorts), 'port_index',cell(1,nPorts), ...
-        'domain',cell(1,nPorts), 'port_id',cell(1,nPorts));
+        'domain',cell(1,nPorts), 'port_id',cell(1,nPorts), ...
+        'internal_name',cell(1,nPorts));
 
     for i = 1:nPorts
         % Name (required)
@@ -142,6 +149,13 @@ function arr = normalizePortArray(raw, direction)
             arr(i).port_id = char(raw(i).port_id);
         else
             arr(i).port_id = '';
+        end
+
+        % Internal name (optional: builder's block name inside the model)
+        if isfield(raw, 'internal_name') && ~isempty(raw(i).internal_name)
+            arr(i).internal_name = char(raw(i).internal_name);
+        else
+            arr(i).internal_name = '';
         end
     end
 end

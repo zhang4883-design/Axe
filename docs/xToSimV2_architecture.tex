@@ -1,0 +1,456 @@
+\documentclass[aspectratio=169]{beamer}
+\usepackage{MathWorksLatexSty}
+\usetikzlibrary{positioning, arrows.meta, fit, calc, shapes.geometric}
+\usepackage{booktabs}
+
+\title{xToSimV2: LLM-Orchestrated Deterministic Model Construction}
+\author{Fei Zhang}
+\date{\today}
+
+\begin{document}
+
+\mathworkstitleframe
+
+% ============================================================
+\begin{frame}{The Problem}
+\begin{columns}[T]
+\column{0.48\textwidth}
+\textbf{Building Simulink models from papers is slow:}
+\begin{itemize}
+    \item Read paper, extract equations
+    \item Normalize to first-order form
+    \item Create blocks, wire, set parameters
+    \item Debug wiring errors
+    \item Validate against paper's results
+\end{itemize}
+
+\vspace{0.5em}
+A typical 6-state system: \textbf{2--4 hours} manual
+
+\column{0.48\textwidth}
+\textbf{LLM alone can't solve it:}
+\begin{itemize}
+    \item Hallucinates port layouts
+    \item No deterministic block creation
+    \item Can't probe live MATLAB state
+    \item Iterates 10+ times on wiring
+    \item No guaranteed correctness
+\end{itemize}
+
+\vspace{0.5em}
+Fully programmatic (\texttt{add\_block}): \textbf{50\%+ failure}
+\end{columns}
+\end{frame}
+
+% ============================================================
+\begin{frame}{The Insight: Separate Intelligence from Precision}
+\begin{center}
+\begin{tikzpicture}[
+    box/.style={rectangle, draw=mwblue, thick, fill=mwblue!10,
+                minimum width=4.2cm, minimum height=1.8cm, font=\small\bfseries,
+                rounded corners=3pt, align=center},
+    arrow/.style={thick, -{Stealth[length=3mm]}}
+]
+
+\node[box] (llm) at (0, 0) {LLM};
+\node[below=2mm of llm, font=\scriptsize, align=center] {Reads, reasons, decides\\orchestrates, debugs};
+
+\node[box, draw=mworange, fill=mworange!10] (builder) at (7.5, 0) {Builders};
+\node[below=2mm of builder, font=\scriptsize, align=center] {Execute deterministically\\build correct models fast};
+
+\draw[arrow, mwblue] ([yshift=3mm]llm.east) -- node[above, font=\scriptsize] {spec + parameters} ([yshift=3mm]builder.west);
+\draw[arrow, mworange] ([yshift=-3mm]builder.west) -- node[below, font=\scriptsize] {model + metadata} ([yshift=-3mm]llm.east);
+
+\node[below=2.2cm of llm, font=\scriptsize, text=mwdarkblue, align=center] {Engineering judgment\\Pattern recognition\\Error diagnosis};
+\node[below=2.2cm of builder, font=\scriptsize, text=mworange!80!black, align=center] {Pratt parser (LaTeX $\to$ blocks)\\Topology wiring\\Port contracts};
+
+\end{tikzpicture}
+\end{center}
+\end{frame}
+
+% ============================================================
+\begin{frame}{Architecture: A--B--C--D--E--F}
+\begin{center}
+\begin{tikzpicture}[
+    stage/.style={rectangle, draw=mwblue, thick, rounded corners=3pt,
+                  minimum width=1.8cm, minimum height=0.8cm, align=center,
+                  font=\small\bfseries, fill=#1},
+    arrow/.style={thick, -{Stealth[length=2.5mm]}, mwgray}
+]
+
+\node[stage=mwblue!10] (A) at (0,0) {A};
+\node[stage=mwblue!10] (B) at (2.6,0) {B};
+\node[stage=mworange!10] (C) at (5.2,0) {C};
+\node[stage=mwgreen!10] (D) at (7.8,0) {D};
+\node[stage=mwred!10] (E) at (10.4,0) {E};
+\node[stage=mwgray!15] (F) at (13.0,0) {F};
+
+\draw[arrow] (A) -- (B);
+\draw[arrow] (B) -- (C);
+\draw[arrow] (C) -- (D);
+\draw[arrow] (D) -- (E);
+\draw[arrow] (E) -- (F);
+
+% Labels above
+\node[above=3mm of A, font=\scriptsize, text=mwdarkblue] {LLM};
+\node[above=3mm of B, font=\scriptsize, text=mwdarkblue] {LLM};
+\node[above=3mm of C, font=\scriptsize, text=mworange] {Builder};
+\node[above=3mm of D, font=\scriptsize, text=mwgreen] {Helpers};
+\node[above=3mm of E, font=\scriptsize, text=mwred] {Sim+LLM};
+\node[above=3mm of F, font=\scriptsize, text=gray] {Helpers};
+
+% Labels below
+\node[below=3mm of A, font=\scriptsize, align=center] {INTAKE};
+\node[below=3mm of B, font=\scriptsize, align=center] {PLAN};
+\node[below=3mm of C, font=\scriptsize, align=center] {BUILD};
+\node[below=3mm of D, font=\scriptsize, align=center] {COMPOSE};
+\node[below=3mm of E, font=\scriptsize, align=center] {VALIDATE};
+\node[below=3mm of F, font=\scriptsize, align=center] {DELIVER};
+
+\end{tikzpicture}
+\end{center}
+
+\vspace{0.5em}
+\begin{columns}[T]
+\column{0.32\textwidth}
+\centering\color{mwdarkblue}\textbf{LLM decides}\\[3pt]
+{\scriptsize What to build, how to decompose, which builder per component}
+
+\column{0.32\textwidth}
+\centering\color{mworange}\textbf{Builders execute}\\[3pt]
+{\scriptsize Deterministic, fast, correct. No iteration needed.}
+
+\column{0.32\textwidth}
+\centering\color{mwgreen}\textbf{Helpers compose}\\[3pt]
+{\scriptsize Wire, layout, validate, package into deliverable.}
+\end{columns}
+\end{frame}
+
+% ============================================================
+\begin{frame}{The Builders: Deterministic Engines}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Builder} & \textbf{Input} & \textbf{Output} \\
+\midrule
+\textcolor{mwdarkblue}{\textbf{odeBuilder}} & LaTeX equations & Simulink model (Pratt parser) \\[4pt]
+\textcolor{mwdarkblue}{\textbf{odeBuilder\_cps}} & Mode-switching ODEs & Stateflow + subsystems \\[4pt]
+\textcolor{mworange}{\textbf{simscapeBuilder}} & Physical topology & Simscape network \\[4pt]
+\textcolor{mwgreen}{\textbf{blocksetBuilder}} & Recognized pattern & Validated library block \\[4pt]
+\textcolor{mwgreen}{\textbf{lookupTableBuilder}} & Data tables/curves & n-D Lookup Table \\[4pt]
+\textcolor{mwred}{\textbf{stateflowBuilder}} & State machine spec & Stateflow chart \\[4pt]
+\textcolor{mwred}{\textbf{simeventsBuilder}} & Queue/server spec & SimEvents model \\
+\bottomrule
+\end{tabular}
+
+\vspace{1em}
+\textbf{Key property:} Same input $\to$ same output. Every time. No randomness.\\[3pt]
+{\small Each builder returns: working model + metadata + standardized interface (port contracts)}
+\end{frame}
+
+% ============================================================
+\begin{frame}[fragile]{odeBuilder: LaTeX $\to$ Simulink in One Call}
+\begin{columns}[T]
+\column{0.45\textwidth}
+\textbf{Input:} LaTeX equation string
+
+\begin{tcolorbox}[codebox]
+\begin{lstlisting}[style=matlab]
+eqStr = ['"\dot{x} = v" ' ...
+  '"\dot{v} = (F-b*v)/m" ' ...
+  '"y = x"'];
+
+[c, m, cellEq] = odeBuilder( ...
+  eqStr, 'mass_spring', ...
+  'Params', struct('m',2,'b',0.5), ...
+  'IC', struct('x',0,'v',0));
+\end{lstlisting}
+\end{tcolorbox}
+
+\column{0.52\textwidth}
+\textbf{What happens (deterministic):}
+\begin{enumerate}
+    \item Pratt parser tokenizes LaTeX
+    \item Builds AST (operator precedence)
+    \item Maps nodes to Simulink blocks:
+    \begin{itemize}
+        \item $\dot{x}$ $\to$ Integrator
+        \item $*$ $\to$ Product
+        \item $+/-$ $\to$ Sum
+        \item literal $\to$ Constant
+    \end{itemize}
+    \item Wires block graph from AST edges
+    \item Writes InitFcn (params + ICs)
+    \item Returns block mapping metadata
+\end{enumerate}
+\end{columns}
+
+\vspace{0.3em}
+\textbf{Result:} Complete, runnable model. Press play. No iteration.
+\end{frame}
+
+% ============================================================
+\begin{frame}{LLM Role: The Engineering Brain}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{\textcolor{mwdarkblue}{LLM Task}} & \textbf{Why builders can't do this} \\
+\midrule
+Read PDF, extract equations & Requires vision + domain knowledge \\[4pt]
+Classify: ``this is a PID'' & Requires pattern recognition \\[4pt]
+Decide subsystem boundaries & Requires engineering judgment \\[4pt]
+Name ports from physics & Requires semantic understanding \\[4pt]
+Write wiring plan & Requires system-level reasoning \\[4pt]
+Diagnose failed test & Requires root-cause analysis \\[4pt]
+Choose pipeline path & Engineering trade-off \\
+\bottomrule
+\end{tabular}
+
+\vspace{0.8em}
+The LLM does everything that requires \textbf{understanding}.\\
+Builders do everything that requires \textbf{precision}.
+\end{frame}
+
+% ============================================================
+\begin{frame}{Stage D: Multiple Paths, Same Architecture}
+\begin{center}
+\begin{tikzpicture}[
+    path/.style={rectangle, draw=mwblue, thick, rounded corners=3pt,
+                 minimum width=3.2cm, minimum height=1.2cm, align=center,
+                 font=\scriptsize, fill=#1},
+    arrow/.style={thick, -{Stealth[length=2mm]}, mwgray}
+]
+
+% Decision
+\node[diamond, draw=mwdarkblue, thick, fill=mwblue!10, minimum width=1.2cm,
+      minimum height=1cm, align=center, font=\scriptsize\bfseries] (dec) at (0, 0.5) {Stage B\\decides};
+
+% Paths
+\node[path=mwgray!10] (skip) at (-5, -1.8) {\textbf{Skip}\\[2pt]Single component\\or pure Simscape};
+\node[path=mworange!10] (hier) at (-1.7, -1.8) {\textbf{createHierarchy}\\[2pt]Same builder\\partition flat model};
+\node[path=mwgreen!10] (comp) at (1.7, -1.8) {\textbf{composeModel}\\[2pt]Different builders\\bottom-up assembly};
+\node[path=mwblue!10] (ctrl) at (5, -1.8) {\textbf{+ Controllers}\\[2pt]addProgrammatic-\\Blocks};
+
+\draw[arrow] (dec) -- (skip);
+\draw[arrow] (dec) -- (hier);
+\draw[arrow] (dec) -- (comp);
+\draw[arrow] (dec) -- (ctrl);
+
+\end{tikzpicture}
+\end{center}
+
+\vspace{0.3em}
+\textbf{Not a rigid pipeline.} The LLM decides the path through Stage D based on what Stage B classified. Simple models skip composition entirely.
+\end{frame}
+
+% ============================================================
+\begin{frame}[fragile]{Mixed-Builder Composition}
+\textbf{When components naturally map to different builders:}
+
+\begin{tcolorbox}[codebox]
+\begin{lstlisting}[style=matlab]
+% Each builder produces a standalone model + interface
+[mdl1, meta1] = odeBuilder(bodyEqs, 'Body', 'Params', p);
+[mdl2, meta2] = simscapeBuilder(battSpec, 'Battery');
+[mdl3, meta3] = lookupTableBuilder(mapSpec, 'EngineMap');
+
+% Compose: wires via standardized port contracts
+interfaces = [meta1.interface, meta2.interface, meta3.interface];
+wiring(1) = struct('from_component','Body', 'from_port','speed', ...
+    'to_component','EngineMap', 'to_port','rpm', 'type','signal');
+
+[topMdl, composeMeta] = composeModel(interfaces, wiring, 'vehicle');
+\end{lstlisting}
+\end{tcolorbox}
+
+\vspace{0.3em}
+\begin{itemize}
+    \item \textbf{Pre-build:} \texttt{generateArchitecture(plan)} --- System Composer visualization
+    \item \textbf{Post-build:} \texttt{verifyArchitecture(mdl, arch)} --- conformance check
+\end{itemize}
+\end{frame}
+
+% ============================================================
+\begin{frame}{Local RAG: Probing Instead of Memorizing}
+\begin{columns}[T]
+\column{0.45\textwidth}
+\textbf{Problem:}
+\begin{itemize}
+    \item Simscape: 500+ blocks, 6 domains
+    \item Port layouts are version-dependent
+    \item Multi-domain blocks (EMC: electrical + translational on same side)
+    \item LLM training data is stale
+\end{itemize}
+
+\vspace{0.5em}
+\textbf{Memorization $\to$ hallucination}\\
+{\scriptsize Wrong port $\to$ broken wiring $\to$ 10 debug iterations}
+
+\column{0.52\textwidth}
+\textbf{Solution: Query the live installation}
+
+\begin{tikzpicture}[
+    ragstep/.style={rectangle, draw=mwblue, thick, rounded corners=2pt,
+                 fill=mwblue!5, minimum width=4.5cm, minimum height=0.6cm,
+                 font=\scriptsize, align=left},
+    arrow/.style={thick, -{Stealth[length=2mm]}, mwblue}
+]
+\node[ragstep] (s1) at (0, 2.0) {1. Add block to temp model};
+\node[ragstep] (s2) at (0, 1.0) {2. Try \texttt{add\_line} to each domain ref};
+\node[ragstep] (s3) at (0, 0.0) {3. Success = port is that domain};
+\node[ragstep, draw=mwgreen, fill=mwgreen!5] (s4) at (0, -1.0) {4. Return \texttt{info.physicalPorts}};
+
+\draw[arrow] (s1) -- (s2);
+\draw[arrow] (s2) -- (s3);
+\draw[arrow] (s3) -- (s4);
+\end{tikzpicture}
+\end{columns}
+
+\vspace{0.3em}
+\textbf{Version-proof. Zero maintenance. Authoritative.} Simscape itself enforces the rules.
+\end{frame}
+
+% ============================================================
+\begin{frame}{Local RAG vs Traditional RAG}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Concept} & \textbf{Traditional RAG} & \textbf{Local RAG (xToSimV2)} \\
+\midrule
+Knowledge base & Vector database & Installed MATLAB libraries \\[4pt]
+Query & Embedding similarity & \texttt{add\_line} + catch \\[4pt]
+Retrieval & Top-k text chunks & Port domain classification \\[4pt]
+Augmentation & Inject into prompt & Structured \texttt{info.physicalPorts} \\[4pt]
+Authoritative? & Depends on corpus & \textbf{Yes} --- Simscape enforces \\[4pt]
+Maintenance & Re-index on updates & \textbf{None} --- always live \\
+\bottomrule
+\end{tabular}
+
+\vspace{0.8em}
+Also applied to:
+\begin{itemize}
+    \item \textbf{SimEvents statistics ports} --- probe which toggle creates which output
+    \item \textbf{Block discovery} --- \texttt{findBlock(keyword)} searches live library browser
+    \item \textbf{License detection} --- check what toolboxes are actually installed
+\end{itemize}
+\end{frame}
+
+% ============================================================
+\begin{frame}{Port Contracts: The Composition Interface}
+\begin{center}
+\begin{tikzpicture}[
+    comp/.style={rectangle, draw=mwblue, thick, rounded corners=3pt,
+                 minimum width=3.2cm, minimum height=2cm, align=center,
+                 font=\small\bfseries, fill=#1},
+    port/.style={rectangle, draw=mwgray, fill=white, minimum width=1.5cm,
+                 minimum height=0.3cm, font=\tiny, align=center},
+    arrow/.style={thick, -{Stealth[length=2mm]}, mwdarkblue}
+]
+
+\node[comp=mworange!10] (A) at (0, 0) {Vehicle Body};
+\node[font=\tiny, below=0mm of A.south] {\textit{odeBuilder}};
+\node[port, anchor=east] (Ao1) at ([xshift=2mm, yshift=5mm]A.east) {vx};
+\node[port, anchor=east] (Ao2) at ([xshift=2mm, yshift=-5mm]A.east) {slip\_angle};
+\node[port, anchor=west] (Ai1) at ([xshift=-2mm]A.west) {Fy\_tire};
+
+\node[comp=mwgreen!10] (B) at (7.5, 0) {Magic Formula Tire};
+\node[font=\tiny, below=0mm of B.south] {\textit{blocksetBuilder}};
+\node[port, anchor=west] (Bi1) at ([xshift=-2mm, yshift=5mm]B.west) {alpha};
+\node[port, anchor=west] (Bi2) at ([xshift=-2mm, yshift=-5mm]B.west) {Fz};
+\node[port, anchor=east] (Bo1) at ([xshift=2mm]B.east) {Fy};
+
+\draw[arrow] (Ao2.east) -- ++(0.6,0) |- (Bi1.west);
+\draw[arrow] (Bo1.east) -- ++(0.6,0) |- (Ai1.west);
+
+\end{tikzpicture}
+\end{center}
+
+\vspace{0.5em}
+\begin{itemize}
+    \item Every builder returns \texttt{meta.interface} --- standardized struct from \texttt{buildInterface()}
+    \item \texttt{composeModel} auto-detects signal vs.\ conserving connections
+    \item Inserts Simulink-PS / PS-Simulink converters at domain boundaries
+    \item LLM defines the wiring plan; helpers execute deterministically
+\end{itemize}
+\end{frame}
+
+% ============================================================
+\begin{frame}{Division of Labor}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{\textcolor{mwdarkblue}{LLM (intelligence)}} & \textbf{\textcolor{mworange}{Deterministic code (precision)}} \\
+\midrule
+Reads PDF, extracts equations & Parses LaTeX, builds AST \\[4pt]
+Classifies: ``this is a PID'' & Creates PID block with exact params \\[4pt]
+Decides subsystem boundaries & \texttt{createHierarchy} partitions model \\[4pt]
+Names ports from physics & \texttt{cleanupHierarchy} renumbers \\[4pt]
+Writes wiring plan & \texttt{composeModel} wires by contract \\[4pt]
+Diagnoses failed test & \texttt{evaluateTests} scores PASS/FAIL \\[4pt]
+Chooses pipeline path & Helpers execute that path \\
+\bottomrule
+\end{tabular}
+
+\vspace{0.8em}
+\textbf{Invariants:}
+\begin{itemize}
+    \item LLM never calls \texttt{add\_block}/\texttt{add\_line} directly
+    \item Builders never make engineering judgment calls
+    \item Same spec always produces the same model
+\end{itemize}
+\end{frame}
+
+% ============================================================
+\begin{frame}{Results}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{Metric} & \textbf{Manual / raw LLM} & \textbf{xToSimV2} \\
+\midrule
+6-state ODE model & 2--4 hours & 3--5 minutes \\[4pt]
+Wiring success (first attempt) & $\sim$50\% & $>$95\% \\[4pt]
+Port hallucination rate & High & Zero (localRAG) \\[4pt]
+Multi-builder composition & Not attempted & Automated \\[4pt]
+Deterministic reproduction & No & Yes \\[4pt]
+Validation coverage & Manual & 3+ automated tests \\
+\bottomrule
+\end{tabular}
+
+\vspace{0.8em}
+\textbf{Tested on 7 systems:}\\
+{\small Ship dynamics, EV powertrain, induction motor, robot arm, power converters, quadrotor, electrodynamic loudspeaker. All produce validated, deliverable-quality models.}
+\end{frame}
+
+% ============================================================
+\begin{frame}{Key Design Decisions}
+\begin{enumerate}
+    \item \textbf{Builders are pure functions} --- same spec $\to$ same model. Testable, debuggable, version-controllable.
+
+    \item \textbf{LLM never touches Simulink directly} --- all model manipulation through builder APIs or composition helpers.
+
+    \item \textbf{Local RAG over memorization} --- probe live MATLAB for port info, block capabilities, toolboxes. Version-proof.
+
+    \item \textbf{Interface contracts decouple builders} --- any builder can connect to any other via \texttt{meta.interface}.
+
+    \item \textbf{One architecture, many paths} --- LLM decides the path through Stage D based on system complexity.
+
+    \item \textbf{Fail fast, diagnose, don't iterate blindly} --- builders succeed or return structured errors.
+\end{enumerate}
+\end{frame}
+
+% ============================================================
+\begin{frame}{Summary}
+\begin{center}
+\begin{tikzpicture}[
+    box/.style={rectangle, draw=mwblue, very thick, rounded corners=5pt,
+                minimum width=10cm, minimum height=1cm, align=center,
+                font=\large, fill=mwblue!5}
+]
+\node[box] (b1) at (0, 2.0) {LLM = engineering brain};
+\node[box, draw=mworange, fill=mworange!5] (b2) at (0, 0.5) {Builders = deterministic hands};
+\node[box, draw=mwgreen, fill=mwgreen!5] (b3) at (0, -1.0) {Local RAG = live knowledge};
+\end{tikzpicture}
+\end{center}
+
+\vspace{0.8em}
+\begin{center}
+{\large \texttt{x} $\to$ spec $\to$ builders $\to$ model $\to$ validated deliverable}
+\end{center}
+\end{frame}
+
+\end{document}

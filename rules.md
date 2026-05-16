@@ -69,6 +69,7 @@ These rules override any improvised approach. If in doubt, follow this file.
 ## Building
 - **ALWAYS** use `odeBuilder` as the default builder (auto-sorts algebraics, sets Constants, writes InitFcn, wires algebraics)
 - **NEVER** close the model between build and createHierarchy (stale handles)
+- **NEVER** put parameters in `buildInterface` ports — interface ports are ONLY for signals that flow between components at runtime. Parameters (m, Cd, Kp, R, L, etc.) stay as internal Constants driven by InitFcn. If it's set once and doesn't change during simulation, it's not an interface port.
 
 ## Hierarchy and Layout
 - **ALWAYS** `createHierarchy` -> `cleanupHierarchy` -> port naming -> `layoutSignalFlow`

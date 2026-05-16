@@ -337,7 +337,7 @@ function [valid, issues] = validatePlan(plan)
     % Validate each component
     compNames = {};
     validBuilders = {'odeBuilder','simscapeBuilder','blocksetBuilder', ...
-        'lookupTableBuilder','odeBuilder_cps'};
+        'lookupTableBuilder','odeBuilder_cps','stateflowBuilder','simeventsBuilder'};
 
     for ci = 1:numel(plan.components)
         comp = plan.components(ci);
@@ -402,6 +402,12 @@ function iface = buildComponent(comp, systemName, verbose)
 
         case 'lookupTableBuilder'
             iface = buildWithLookupTableBuilder(comp, systemName, verbose);
+
+        case 'stateflowBuilder'
+            iface = buildWithStateflowBuilder(comp, verbose);
+
+        case 'simeventsBuilder'
+            iface = buildWithSimeventsBuilder(comp, verbose);
 
         otherwise
             error('executePlan:unknownBuilder', 'Unknown builder: %s', comp.builder);
@@ -686,6 +692,58 @@ function iface = buildWithLookupTableBuilder(comp, systemName, verbose)
     ports = struct('inputs', inputPorts, 'outputs', outputPorts, ...
         'conserving', struct('name',{}, 'domain',{}, 'port_id',{}, 'direction',{}));
     iface = buildInterface(comp.name, 'lookupTableBuilder', mdlName, ports);
+end
+
+%% ===== simeventsBuilder dispatch =====
+function iface = buildWithSimeventsBuilder(comp, verbose)
+    spec = comp.spec;
+
+    % Model name
+    mdlName = matlab.lang.makeValidName(lower(comp.name));
+    if ~isempty(which(mdlName)) && ~bdIsLoaded(mdlName)
+        mdlName = [mdlName '_mdl'];
+    end
+    if bdIsLoaded(mdlName)
+        close_system(mdlName, 0);
+    end
+
+    % Build options
+    opts = {};
+    if isfield(spec, 'stop_time')
+        opts = [opts, {'StopTime', spec.stop_time}];
+    end
+
+    % Call simeventsBuilder
+    [~, meta, ~] = simeventsBuilder(spec, mdlName, opts{:});
+
+    % Return interface from meta
+    iface = meta.interface;
+end
+
+%% ===== stateflowBuilder dispatch =====
+function iface = buildWithStateflowBuilder(comp, verbose)
+    spec = comp.spec;
+
+    % Model name
+    mdlName = matlab.lang.makeValidName(lower(comp.name));
+    if ~isempty(which(mdlName)) && ~bdIsLoaded(mdlName)
+        mdlName = [mdlName '_mdl'];
+    end
+    if bdIsLoaded(mdlName)
+        close_system(mdlName, 0);
+    end
+
+    % Build options
+    opts = {};
+    if isfield(spec, 'sample_time')
+        opts = [opts, {'SampleTime', spec.sample_time}];
+    end
+
+    % Call stateflowBuilder
+    [~, meta, ~] = stateflowBuilder(spec, mdlName, opts{:});
+
+    % Return interface from meta (stateflowBuilder already builds it)
+    iface = meta.interface;
 end
 
 %% ===== Fallback: build Simscape interface from model =====

@@ -126,12 +126,12 @@ If all else fails, ask the user: "PDF extraction tools are not available. Can yo
 
 Answer these questions (hold in working memory, no tool calls needed):
 
-1. **What is this system?** — Physical domain, application, scale (e.g., "3-DOF surface ship, TSSE program frigate, 409 ft LOA")
-2. **What is the goal?** — What the author is trying to demonstrate or control (e.g., "autopilot for underway replenishment station-keeping at 130 ft lateral separation")
-3. **What is the plant?** — The physical dynamics being modeled (e.g., "nondimensional surge/sway/yaw + propulsion shaft dynamics")
-4. **What is the controller?** — How the system is controlled (e.g., "PD heading controller + speed controller with torque input")
-5. **What does success look like?** — What the paper shows in its results as "working" (e.g., "ship converges to station in ~420s, maintains heading within ±10 deg")
-6. **How is the paper organized?** — Which chapters/sections carry which information (e.g., "Ch.2 = equations, Ch.3 = Simulink architecture, Ch.4 = results, Appendix A = parameter code")
+1. **What is this system?** — Physical domain, application, scale (e.g., "6-DOF rigid body", "3-phase electric drive", "thermal network with 4 nodes")
+2. **What is the goal?** — What the author is trying to demonstrate or control (e.g., "track a reference trajectory", "regulate output under disturbance", "replicate Table 3 results")
+3. **What is the plant?** — The physical dynamics being modeled (e.g., "coupled nonlinear ODEs with state-dependent coefficients")
+4. **What is the controller?** — How the system is controlled (e.g., "PD controller + feedforward", "LQR with integral action", "open-loop only")
+5. **What does success look like?** — What the paper shows in its results as "working" (e.g., "output converges within 5% in ~2s", "steady-state error < 1%")
+6. **How is the paper organized?** — Which chapters/sections carry which information (e.g., "Sec.2 = equations, Sec.3 = architecture, Sec.4 = results, Appendix = parameters")
 
 **Why this matters for extraction:**
 - **Equation selection:** Knowing the goal tells you which equations are the "final product" vs derivation scaffolding. If the goal is autopilot simulation, the state-space matrices matter more than the strip-theory derivation that computed them.
@@ -533,13 +533,13 @@ For each figure entry:
 
 ```json
 "primary_scenario": {
-  "name": "UNREP approach",
-  "description": "Receive ship approaches supply ship from 3000 ft astern to alongside at 130 ft lateral",
-  "paper_figures": ["Fig 15", "Fig 16", "Fig 17"],
-  "requires": ["command_generation", "speed_control", "heading_control"],
-  "feedback_signals": ["Xo", "Yo"],
-  "stop_time": 600,
-  "initial_conditions": {"Xo": -3000, "Yo": 0, "psi": 0}
+  "name": "<descriptive name from paper>",
+  "description": "<one sentence: what happens in this simulation>",
+  "paper_figures": ["Fig X", "Fig Y"],
+  "requires": ["<capability1>", "<capability2>"],
+  "feedback_signals": ["<signal1>", "<signal2>"],
+  "stop_time": <seconds from paper>,
+  "initial_conditions": {"<state1>": <value>, "<state2>": <value>}
 }
 ```
 
@@ -624,16 +624,16 @@ Continue appending to `spec.ambiguities` in all subsequent phases whenever a non
     "language": "matlab",
     "pages": [45, 54],
     "role": "parameter_computation",
-    "name": "HYDROGEN.M",
-    "description": "Computes hydrodynamic derivatives, A/B/C matrices, wind coefficients, engine constants"
+    "name": "<FILENAME>.M",
+    "description": "<what it computes: coefficients, matrices, lookup data, etc.>"
   },
   {
     "type": "code",
     "language": "matlab",
     "pages": [55, 58],
     "role": "preprocessing",
-    "name": "CSGEN.M",
-    "description": "Strip-theory hull section coefficients (k1, k2, kprime, Cs)"
+    "name": "<FILENAME>.M",
+    "description": "<what it preprocesses: geometry coefficients, material properties, etc.>"
   },
   {
     "type": "result_plot",
@@ -801,7 +801,7 @@ This detects the most common extraction hallucination: an ODE containing a varia
 
 **Override protocol (STRICT):** To override a `validateExtraction` flag and keep the un-substituted form, you MUST cite the specific equation number(s) in the paper that prove no substituted/inlined form exists anywhere in the document. Acceptable evidence: "I searched all pages after the derivation section and found no combined form — the paper only presents Eq. 5-8 as separate ODE + algebraic pairs." If you cannot cite such evidence, you MUST use the substituted form. **Saying "known false positive" or "re-read and confirmed" without equation-number citations is NOT sufficient to override.**
 
-**This check is not optional.** It catches 100% of tested hallucination cases with zero false positives. The check is domain-agnostic (works on any system, not just motors) because it operates on literal LaTeX fragment matching within the same extraction pass.
+**This check is not optional.** It catches 100% of tested hallucination cases with zero false positives. The check is domain-agnostic because it operates on literal LaTeX fragment matching within the same extraction pass.
 
 Set status to `extracted` after this phase.
 

@@ -117,11 +117,11 @@ Add steering inputs, coordinate transforms, torque sources at the top level. The
 | Non-diagonal mass matrix: `M*xdot = f(x)` requiring `M\f` | MATLAB Function block (cannot express matrix inversion) |
 | State-dependent normalization in denominators (e.g., `u/sqrt(u^2+v^2)`) | MATLAB Function block (singularity handling needs `if`/`max`) |
 | Conditional logic (`if`/`else`, clamping, saturation, mode switching) | MATLAB Function block (no conditional constructs in builders) |
-| Nonlinear algebraic equations (Pacejka, lookup tables) | MATLAB Function block (can't express these) |
+| Empirical nonlinear functions (lookup tables, piecewise curves) | MATLAB Function block or lookupTableBuilder |
 
 **NOT valid reasons for MATLAB Function block:**
 - "Equations look complex" -- odeBuilder handles complexity fine
-- "12+ states" -- odeBuilder built quadrotor 12 ODEs with 6 sin + 6 cos blocks perfectly
+- "12+ states" -- odeBuilder handles 12+ state systems with trig products perfectly
 - "Trig products like cos(phi)sin(theta)cos(psi)" -- native odeBuilder
 - "Coriolis cross-terms like m22*v*r" -- just Product blocks, native odeBuilder
 - "Many algebraic outputs" -- odeBuilder auto-wires these

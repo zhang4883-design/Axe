@@ -1,5 +1,32 @@
 # Changelog
 
+## v2.2.1 — SimEvents Hybrid DES-Continuous Mode (2026-05-15)
+
+### New Capabilities
+- **Hybrid DES-continuous models** — `simeventsBuilder` now supports mixed discrete-event and continuous-time systems (like the MathWorks tank-filling example):
+  - `spec.simulink_functions` — callable Simulink Functions (entity actions invoke them to exchange data between domains)
+  - `spec.continuous_dynamics` — integrators, gains, sums, etc. running alongside DES
+  - `spec.continuous_wiring` — wires continuous blocks, with `DataStoreRead:/DataStoreWrite:` syntax for cross-domain bridging
+  - `spec.hit_crossings` — threshold event detectors (continuous → DES event bridge via Message Send)
+  - `spec.data_stores` — shared state between entity actions and continuous dynamics
+- Auto-selects `ode45` solver when hybrid fields are present (vs `VariableStepDiscrete` for pure DES)
+- Simulink Function body wiring with `arg:` / `ret:` reference syntax
+- Default `u->y` line inside Simulink Functions auto-deleted before custom wiring
+
+---
+
+## v2.2 — Stateflow & SimEvents Builders (2026-05-15)
+
+### New Builders
+- `stateflowBuilder.m` — pure discrete state machines (FSMs, mode managers, supervisory control, protocol controllers). Supports hierarchical states, transition guards/actions, events, typed I/O, and auto-wired Inport/Outport blocks. Distinct from `odeBuilder_cps` (no ODEs per state — pure logic only).
+- `simeventsBuilder.m` — discrete-event simulation models (queuing networks, manufacturing lines, resource allocation). Supports 17+ block types: generators, queues, servers, switches, gates, resource pools, batch processing. Signal I/O bridging via Message Send/Receive.
+
+### Integration
+- `executePlan.m` — added `'stateflowBuilder'` and `'simeventsBuilder'` dispatches
+- `generateArchitecture.m` — maps new builders to System Composer stereotypes
+
+---
+
 ## v2.1 — Multi-Builder Composition & System Composer (2026-05-15)
 
 ### New Capabilities

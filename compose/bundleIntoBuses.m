@@ -345,14 +345,29 @@ end
 % When bundleIntoBuses deletes Outport blocks inside producer subsystems,
 % the top-level lines from those (now-gone) ports become orphaned
 % (SrcPortHandle = -1). Delete them all.
+% IMPORTANT: Skip physical connection lines (Simscape) — deleting them
+% breaks the physical network even if they appear "disconnected".
 danglingLines = find_system(modelName, 'FindAll', 'on', 'SearchDepth', 1, 'Type', 'line');
 nDeleted = 0;
 for dl = numel(danglingLines):-1:1  % reverse order for safe deletion
     try
         src = get_param(danglingLines(dl), 'SrcPortHandle');
         if src == -1
-            delete_line(danglingLines(dl));
-            nDeleted = nDeleted + 1;
+            % Guard: check if destination is a physical port
+            dst = get_param(danglingLines(dl), 'DstPortHandle');
+            isPhysical = false;
+            for di = 1:numel(dst)
+                if dst(di) ~= -1
+                    portType = get_param(dst(di), 'PortType');
+                    if contains(portType, 'connection', 'IgnoreCase', true)
+                        isPhysical = true; break;
+                    end
+                end
+            end
+            if ~isPhysical
+                delete_line(danglingLines(dl));
+                nDeleted = nDeleted + 1;
+            end
         end
     catch
         % Line may already be gone (child segment of a deleted parent)
