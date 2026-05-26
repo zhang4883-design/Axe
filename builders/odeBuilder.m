@@ -77,6 +77,7 @@ p.addParameter('Params', struct(), @isstruct);
 p.addParameter('IC', struct(), @isstruct);
 p.addParameter('Logging', true, @islogical);
 p.addParameter('Arrange', true, @islogical);
+p.addParameter('UseFcn', 'auto', @(x) islogical(x) || ischar(x));
 p.parse(varargin{:});
 
 eqStr = p.Results.eqStr;
@@ -85,6 +86,7 @@ params = p.Results.Params;
 ics = p.Results.IC;
 doLogging = p.Results.Logging;
 doArrange = p.Results.Arrange;
+useFcnOpt = p.Results.UseFcn;
 
 %% Step 1: Normalize input to cell array of equation strings
 cellEq = normalizeInput(eqStr);
@@ -102,6 +104,21 @@ if nEvent > 0 || nReset > 0
     fprintf(', %d event, %d reset', nEvent, nReset);
 end
 fprintf('\n');
+
+%% Step 2b: Fcn block fast path (for algebraic-only systems)
+% Decide whether to use Fcn blocks: 'auto' uses them when all-algebraic and no events
+if ischar(useFcnOpt) && strcmp(useFcnOpt, 'auto')
+    useFcn = (nODE == 0) && (nEvent == 0) && (nReset == 0) && (nAlg >= 2);
+else
+    useFcn = logical(useFcnOpt) && (nODE == 0) && (nEvent == 0);
+end
+
+if useFcn
+    [c, m, info] = buildFcnModel(mdl, cellEq, params, ics, doLogging, doArrange);
+    info.buildTime = toc(tStart);
+    fprintf('odeBuilder [Fcn mode]: done in %.2fs (%d blocks)\n', info.buildTime, info.nBlocks);
+    return;
+end
 
 %% Step 3: Parse each equation into AST
 asts = cell(1, numel(cellEq));
@@ -130,11 +147,8 @@ open_system(mdl);
 %% Step 6: Write InitFcn callback (model is self-contained — runs from Play button)
 writeInitFcnCallback(mdl, params, ics);
 
-%% Step 7: Wire algebraic outputs to ODE consumers
-nWired = wireAlgebraics(mdl, c, m, cellEq, eqTypes);
-if nWired > 0
-    fprintf('  Wired %d algebraic output(s) to ODE consumers\n', nWired);
-end
+%% Step 7: Count algebraic-to-ODE connections (actual wiring done in buildSimulinkModel pass 2)
+nWired = countAlgebraicConsumers(cellEq, eqTypes);
 
 %% Step 7b: Wire event/reset logic (zero-crossing + integrator reset)
 if nEvent > 0
@@ -152,11 +166,16 @@ if doLogging
     addLogging(mdl, m, eqTypes, cellEq);
 end
 
-%% Step 10: Auto-arrange
+%% Step 10: Auto-arrange (beautifyFlat for clean signal-flow layout)
 if doArrange
     try
-        Simulink.BlockDiagram.arrangeSystem(mdl);
+        beautifyFlat(mdl, 'Recurse', false, 'Verbose', false);
     catch
+        % Fallback to basic arrangeSystem if beautifyFlat fails
+        try
+            Simulink.BlockDiagram.arrangeSystem(mdl);
+        catch
+        end
     end
 end
 
@@ -178,6 +197,330 @@ fprintf('odeBuilder: done in %.2fs (%d blocks)\n', info.buildTime, info.nBlocks)
 end
 
 %% ========================================================================
+%  FCN BLOCK FAST PATH — builds algebraic systems using Fcn blocks
+%  ========================================================================
+function [c, m, info] = buildFcnModel(mdl, cellEq, params, ics, doLogging, doArrange)
+%BUILDFCNMODEL Build an all-algebraic model using Fcn blocks (one per equation).
+%   Produces: Constant (params in InitFcn) → Fcn blocks → Outports
+%   Each equation becomes ONE Fcn block. Intermediate results chain via internal signals.
+
+    INPUT_PREFIX = 'u_';  % Must match top-level constant
+    paramNames = fieldnames(params);
+
+    % Parse each equation into LHS = RHS
+    nEq = numel(cellEq);
+    lhsNames = cell(1, nEq);
+    rhsExprs = cell(1, nEq);
+    for i = 1:nEq
+        eqParts = strsplit(cellEq{i}, '=');
+        lhsNames{i} = strtrim(eqParts{1});
+        rhsExprs{i} = strtrim(strjoin(eqParts(2:end), '='));  % handle >= in expr
+    end
+
+    % Determine dependency order: which LHS names appear in later RHS
+    % Build adjacency: eq j depends on eq i if lhsNames{i} appears in rhsExprs{j}
+    depMatrix = false(nEq, nEq);
+    for j = 1:nEq
+        for i = 1:nEq
+            if i ~= j && ~isempty(regexp(rhsExprs{j}, ['(?<![a-zA-Z_])' lhsNames{i} '(?![a-zA-Z_0-9])'], 'once'))
+                depMatrix(j, i) = true;
+            end
+        end
+    end
+    % Topological sort
+    order = topoSort(depMatrix);
+
+    % Identify external inputs: variables in RHS that are NOT params and NOT LHS of any eq
+    allRhsVars = {};
+    builtins = {'max','min','abs','sign','tanh','sin','cos','tan','exp','log','sqrt','atan2','asin','acos','pi','mod','rem','floor','ceil','round'};
+    for i = 1:nEq
+        expr = rhsExprs{i};
+        [starts, ends] = regexp(expr, '[a-zA-Z_][a-zA-Z_0-9]*');
+        for k = 1:numel(starts)
+            name = expr(starts(k):ends(k));
+            % Skip if followed by '(' — it's a function call, not a variable
+            if ends(k) < numel(expr)
+                rest = strtrim(expr(ends(k)+1:end));
+                if ~isempty(rest) && rest(1) == '('
+                    continue;
+                end
+            end
+            allRhsVars{end+1} = name; %#ok<AGROW>
+        end
+    end
+    allRhsVars = unique(allRhsVars);
+    % Remove params, LHS names, and built-in functions/constants
+    externalInputs = setdiff(allRhsVars, [paramNames', lhsNames, builtins]);
+    externalInputs = sort(externalInputs);
+    nInputs = numel(externalInputs);
+
+    % Identify outputs: LHS names that are NOT used by any other RHS (final outputs)
+    % Actually: ALL LHS are outputs (user picks which to expose via interface)
+    % For Fcn mode: mark the last equations in topo order as outputs
+    outputNames = lhsNames;
+
+    %% Create model
+    try, bdclose(mdl); catch, end
+    new_system(mdl);
+    open_system(mdl);
+
+    % Write InitFcn with params
+    writeInitFcnCallback(mdl, params, ics);
+
+    % Assign params to workspace for sim
+    for pi = 1:numel(paramNames)
+        assignin('base', paramNames{pi}, params.(paramNames{pi}));
+    end
+
+    % Assign external inputs to base workspace with zero defaults
+    % (allows standalone verification sim; replaced during composition)
+    for ei = 1:numel(externalInputs)
+        assignin('base', externalInputs{ei}, 0);
+    end
+
+    %% Create Constant blocks for each external input (prefixed for auto-discovery during composition)
+    xOffset = 50;
+    yOffset = 50;
+    ySpacing = 60;
+
+    inputHandles = containers.Map();
+    inputBlkNames = containers.Map();  % maps variable name → prefixed block name
+    for i = 1:nInputs
+        varName = externalInputs{i};
+        blkName = [INPUT_PREFIX varName];  % e.g., 'u_Ft', 'u_Vi'
+        blkPath = [mdl '/' blkName];
+        add_block('simulink/Sources/Constant', blkPath, ...
+            'Value', varName, ...
+            'Position', [xOffset, yOffset + (i-1)*ySpacing, xOffset+80, yOffset + (i-1)*ySpacing + 30]);
+        inputHandles(varName) = get_param(blkPath, 'Handle');
+        inputBlkNames(varName) = blkName;
+    end
+
+    %% Create Fcn blocks in topological order
+    fcnX = xOffset + 250;
+    fcnWidth = 200;
+    fcnHandles = containers.Map();
+
+    for idx = 1:nEq
+        i = order(idx);
+        lhs = lhsNames{i};
+        rhs = rhsExprs{i};
+
+        % Replace parameter names with their values (inline)
+        expr = rhs;
+        for pi = 1:numel(paramNames)
+            pName = paramNames{pi};
+            pVal = params.(pName);
+            % Replace whole-word occurrences
+            expr = regexprep(expr, ['(?<![a-zA-Z_])' pName '(?![a-zA-Z_0-9])'], num2str(pVal, '%.10g'));
+        end
+
+        % Collect signal inputs for this equation (external inputs + upstream LHS)
+        eqInputs = {};
+        % Check which external inputs are used
+        for ei = 1:nInputs
+            if ~isempty(regexp(expr, ['(?<![a-zA-Z_])' externalInputs{ei} '(?![a-zA-Z_0-9])'], 'once'))
+                eqInputs{end+1} = externalInputs{ei}; %#ok<AGROW>
+            end
+        end
+        % Check which upstream LHS vars are used
+        for j = 1:nEq
+            if depMatrix(i, j)
+                eqInputs{end+1} = lhsNames{j}; %#ok<AGROW>
+            end
+        end
+
+        % Replace signal names with u(1), u(2), ...
+        fcnExpr = expr;
+        for ui = 1:numel(eqInputs)
+            fcnExpr = regexprep(fcnExpr, ['(?<![a-zA-Z_])' eqInputs{ui} '(?![a-zA-Z_0-9])'], sprintf('u(%d)', ui));
+        end
+
+        % Handle edge case: no inputs → constant expression
+        if isempty(eqInputs)
+            fcnExpr = expr;  % pure numeric after param inlining
+        end
+
+        % Expand max/min calls to avoid Fcn block u(i)-inside-function bug
+        % Simulink Fcn blocks can't parse u(i) nested in function arguments
+        fcnExpr = expandMaxMin(fcnExpr);
+
+        % Create Fcn block
+        blkPath = [mdl '/' lhs];
+        yPos = yOffset + (idx-1)*ySpacing;
+        add_block('simulink/User-Defined Functions/Fcn', blkPath, ...
+            'Expr', fcnExpr, ...
+            'Position', [fcnX, yPos, fcnX+fcnWidth, yPos+30]);
+        fcnHandles(lhs) = get_param(blkPath, 'Handle');
+
+        % Wire inputs via Mux if >1, or directly if 1
+        if numel(eqInputs) > 1
+            muxPath = [mdl '/Mux_' lhs];
+            muxX = fcnX - 80;
+            add_block('simulink/Signal Routing/Mux', muxPath, ...
+                'Inputs', num2str(numel(eqInputs)), ...
+                'Position', [muxX, yPos-10, muxX+10, yPos+numel(eqInputs)*20+10]);
+            % Wire mux output to Fcn input
+            add_line(mdl, ['Mux_' lhs '/1'], [lhs '/1'], 'autorouting', 'smart');
+            % Wire each input to mux
+            for ui = 1:numel(eqInputs)
+                srcName = eqInputs{ui};
+                % External inputs have prefixed block names
+                if inputBlkNames.isKey(srcName)
+                    srcBlk = inputBlkNames(srcName);
+                else
+                    srcBlk = srcName;  % upstream LHS — block name = variable name
+                end
+                add_line(mdl, [srcBlk '/1'], ['Mux_' lhs '/' num2str(ui)], 'autorouting', 'smart');
+            end
+        elseif numel(eqInputs) == 1
+            srcName = eqInputs{1};
+            if inputBlkNames.isKey(srcName)
+                srcBlk = inputBlkNames(srcName);
+            else
+                srcBlk = srcName;
+            end
+            add_line(mdl, [srcBlk '/1'], [lhs '/1'], 'autorouting', 'smart');
+        end
+        % If no inputs, Fcn evaluates a constant expression — no wiring needed
+    end
+
+    %% Add Outport blocks for final outputs (not consumed by another equation)
+    finalOutputs = {};
+    for i = 1:nEq
+        isConsumed = any(depMatrix(:, i));
+        if ~isConsumed
+            finalOutputs{end+1} = lhsNames{i}; %#ok<AGROW>
+        end
+    end
+
+    outX = fcnX + fcnWidth + 100;
+    for i = 1:numel(finalOutputs)
+        outName = finalOutputs{i};
+        % Outport gets the clean signal name. Rename conflicting Fcn block.
+        outPortName = outName;
+        conflictPath = [mdl '/' outName];
+        try
+            get_param(conflictPath, 'Handle');
+            set_param(conflictPath, 'Name', [outName '_fcn']);
+        catch
+        end
+        outPath = [mdl '/' outPortName];
+        yPos = yOffset + (i-1)*ySpacing;
+        add_block('simulink/Commonly Used Blocks/Out1', outPath, ...
+            'Position', [outX, yPos, outX+30, yPos+14]);
+        % Wire from Fcn block (renamed to _fcn) to Outport
+        add_line(mdl, [outName '_fcn/1'], [outPortName '/1'], 'autorouting', 'smart');
+    end
+
+    %% Signal logging on Fcn block outputs
+    if doLogging
+        for i = 1:numel(finalOutputs)
+            outName = finalOutputs{i};
+            ph = get_param([mdl '/' outName '_fcn'], 'PortHandles');
+            if ~isempty(ph.Outport)
+                set_param(ph.Outport(1), 'DataLogging', 'on', 'DataLoggingName', outName);
+            end
+        end
+    end
+
+    %% Layout
+    if doArrange
+        Simulink.BlockDiagram.arrangeSystem(mdl);
+    end
+
+    %% Save
+    save_system(mdl);
+
+    %% Return info (compatible with odeBuilder output format)
+    c = struct();
+    c.name = mdl;
+    m = struct();
+    m.name = mdl;
+    info = struct();
+    info.nBlocks = numel(find_system(mdl, 'SearchDepth', 1, 'Type', 'Block'));
+    info.nEquations = nEq;
+    info.nODE = 0;
+    info.nAlgebraic = nEq;
+    info.nEvent = 0;
+    info.nReset = 0;
+    info.nWired = 0;
+    info.warnings = {};
+    info.fcnMode = true;
+    info.externalInputs = externalInputs;
+    info.finalOutputs = finalOutputs;
+end
+
+function order = topoSort(depMatrix)
+%TOPOSORT Topological sort of equations given dependency matrix.
+    n = size(depMatrix, 1);
+    inDegree = sum(depMatrix, 2);
+    order = zeros(1, n);
+    queue = find(inDegree == 0)';
+    idx = 0;
+    while ~isempty(queue)
+        node = queue(1);
+        queue(1) = [];
+        idx = idx + 1;
+        order(idx) = node;
+        % Remove edges from this node
+        dependents = find(depMatrix(:, node));
+        for d = dependents'
+            inDegree(d) = inDegree(d) - 1;
+            if inDegree(d) == 0
+                queue(end+1) = d; %#ok<AGROW>
+            end
+        end
+    end
+    % If cycle detected, append remaining in original order
+    if idx < n
+        remaining = setdiff(1:n, order(1:idx));
+        order(idx+1:n) = remaining;
+    end
+end
+
+function expr = expandMaxMin(expr)
+%EXPANDMAXMIN Replace max(a,b)/min(a,b) with abs-based equivalents.
+%   Simulink Fcn blocks cannot parse u(i) nested inside max/min/sign arguments.
+%   max(a,b) → ((a)+(b)+abs((a)-(b)))/2
+%   min(a,b) → ((a)+(b)-abs((a)-(b)))/2
+%   sign(x) → sgn(x)  (Fcn block uses C-style 'sgn', not MATLAB 'sign')
+    expr = regexprep(expr, '(?<![a-zA-Z_])sign(?=\()', 'sgn');
+    maxIter = 20;  % prevent infinite loops
+    for iter = 1:maxIter
+        % Find innermost max( or min( — one that has no nested max/min inside
+        [startIdx, tokIdx] = regexp(expr, '(max|min)\(', 'start', 'tokenExtents');
+        if isempty(startIdx), break; end
+        % Process the FIRST occurrence
+        funcStart = startIdx(1);
+        funcName = expr(tokIdx{1}(1):tokIdx{1}(2));
+        % Find the matching closing paren and comma separator
+        parenStart = funcStart + length(funcName);  % position of '('
+        depth = 1;
+        commaPos = 0;
+        pos = parenStart + 1;
+        while pos <= length(expr) && depth > 0
+            ch = expr(pos);
+            if ch == '(', depth = depth + 1;
+            elseif ch == ')', depth = depth - 1;
+            elseif ch == ',' && depth == 1, commaPos = pos;
+            end
+            pos = pos + 1;
+        end
+        if commaPos == 0 || depth ~= 0, break; end  % malformed, skip
+        parenEnd = pos - 1;
+        argA = strtrim(expr(parenStart+1:commaPos-1));
+        argB = strtrim(expr(commaPos+1:parenEnd-1));
+        if strcmp(funcName, 'max')
+            replacement = sprintf('(((%s)+(%s)+abs((%s)-(%s)))/2)', argA, argB, argA, argB);
+        else
+            replacement = sprintf('(((%s)+(%s)-abs((%s)-(%s)))/2)', argA, argB, argA, argB);
+        end
+        expr = [expr(1:funcStart-1) replacement expr(parenEnd+1:end)];
+    end
+end
+
+%% ========================================================================
 %  HELPER FUNCTIONS
 %  ========================================================================
 
@@ -192,6 +535,14 @@ function cellEq = normalizeInput(eqStr)
         tokens = regexp(eqStr, '"([^"]+)"', 'tokens');
         if ~isempty(tokens)
             cellEq = cellfun(@(t) t{1}, tokens, 'UniformOutput', false);
+        elseif contains(eqStr, newline)
+            % Newline-separated equations (e.g., from strjoin({...}, '\n'))
+            cellEq = strsplit(eqStr, newline);
+            cellEq = cellEq(~cellfun(@isempty, strtrim(cellEq)));
+        elseif contains(eqStr, ';')
+            % Semicolon-separated equations
+            cellEq = strsplit(eqStr, ';');
+            cellEq = cellEq(~cellfun(@isempty, strtrim(cellEq)));
         else
             % Single equation without quotes
             cellEq = {strtrim(eqStr)};
@@ -1048,11 +1399,18 @@ function [m, warnings] = buildSimulinkModel(mdl, c, asts, cellEq, eqTypes, param
                 continue;
             end
 
-            % Named variable → Constant block (parameters, inputs)
+            % Named variable → Constant block (parameters keep name, inputs get prefix)
             if c.varMap.isKey(op) && ~any(strcmp(op, excludeFromConst))
+                INPUT_PREFIX = 'u_';
                 cleanName = regexprep(op, '\\', '');
-                if isempty(find_system(mdl, 'SearchDepth', 1, 'Name', cleanName))
-                    h = add_block('simulink/Sources/Constant', [mdl '/' cleanName], ...
+                isParam = any(strcmp(cleanName, paramNames));
+                if ~isParam
+                    blkLabel = [INPUT_PREFIX cleanName];  % external input: prefixed
+                else
+                    blkLabel = cleanName;  % parameter: keep original name
+                end
+                if isempty(find_system(mdl, 'SearchDepth', 1, 'Name', blkLabel))
+                    h = add_block('simulink/Sources/Constant', [mdl '/' blkLabel], ...
                         'Value', cleanName, ...
                         'Position', [xPos, yPos, xPos+60, yPos+25]);
                     blockHandles(nodeIdx) = h;
@@ -1060,7 +1418,7 @@ function [m, warnings] = buildSimulinkModel(mdl, c, asts, cellEq, eqTypes, param
                     m.varNode(op) = h;
                     yPos = yPos + 50;
                 else
-                    existH = get_param([mdl '/' cleanName], 'Handle');
+                    existH = get_param([mdl '/' blkLabel], 'Handle');
                     blockHandles(nodeIdx) = existH;
                     m.nodeToBlock(nodeIdx) = existH;
                     m.varNode(op) = existH;
@@ -1306,10 +1664,17 @@ function [m, warnings] = buildSimulinkModel(mdl, c, asts, cellEq, eqTypes, param
                 end
             end
         else
-            % Algebraic: create Outport block
+            % Algebraic: create Outport block (clean name, no suffix)
             lhsVar = asts{eq}.lhs.value;
             cleanName = regexprep(lhsVar, '\\', '');
-            outName = [cleanName 'out'];
+            outName = cleanName;
+            outPath = [mdl '/' outName];
+            % If name collides with an internal block, rename that block
+            try
+                get_param(outPath, 'Handle');
+                set_param(outPath, 'Name', [outName '_alg']);
+            catch
+            end
             h_out = add_block('simulink/Sinks/Out1', [mdl '/' outName], ...
                 'Position', [xPos+400, yPos, xPos+430, yPos+20]);
             yPos = yPos + 40;
@@ -1414,10 +1779,6 @@ function writeInitFcnCallback(mdl, params, ics)
     set_param(mdl, 'InitFcn', initFcn);
 end
 
-function dsts = edgesDst(G)
-%EDGESDST Get all destination node indices from graph edges.
-    dsts = G.Edges.EndNodes(:,2);
-end
 
 %% ========================================================================
 %  POST-BUILD HELPERS
@@ -1479,25 +1840,23 @@ function setICs(mdl, m, ics)
     end
 end
 
-function nWired = wireAlgebraics(mdl, c, m, cellEq, eqTypes)
-%WIREALGEBRAICS Wire algebraic output signals to ODE blocks that consume them.
-%   When an algebraic variable appears on the RHS of an ODE, the Outport
-%   block's signal needs to be branched to those consumer blocks.
-    nWired = 0;
+function nConsumers = countAlgebraicConsumers(cellEq, eqTypes)
+%COUNTALGEBRAICCONSUMERS Count how many ODE equations reference algebraic outputs.
+%   This is informational only — actual wiring is done by the second pass in
+%   buildSimulinkModel (L1706-1752) which re-wires edges from algebraic vars.
+    nConsumers = 0;
 
-    % Find algebraic output variables and their Outport blocks
     for eq = 1:numel(cellEq)
         if ~strcmp(eqTypes{eq}, 'algebraic'), continue; end
 
         lhsVar = extractLhsVar(cellEq{eq});
         if isempty(lhsVar), continue; end
 
-        % Check if this algebraic variable appears in any ODE's RHS
+        % Check if this algebraic variable appears in any ODE's RHS (word-boundary match)
         for odeEq = 1:numel(cellEq)
             if ~strcmp(eqTypes{odeEq}, 'ode'), continue; end
-            if contains(cellEq{odeEq}, lhsVar)
-                % The algebraic output feeds this ODE — wiring handled by graph edges
-                nWired = nWired + 1;
+            if ~isempty(regexp(cellEq{odeEq}, ['(?<![a-zA-Z_])' lhsVar '(?![a-zA-Z_0-9])'], 'once'))
+                nConsumers = nConsumers + 1;
             end
         end
     end
@@ -1509,7 +1868,7 @@ function varName = extractLhsVar(eqStr)
     varName = strtrim(parts{1});
 end
 
-function addLogging(mdl, m, eqTypes, cellEq)
+function addLogging(mdl, ~, ~, ~)
 %ADDLOGGING Enable signal logging on integrator outputs and algebraic outputs.
     % Log all integrator outputs (state variables)
     intBlocks = find_system(mdl, 'SearchDepth', 1, 'BlockType', 'Integrator');
@@ -1540,7 +1899,7 @@ function addLogging(mdl, m, eqTypes, cellEq)
     end
 end
 
-function wireEvents(mdl, m, eventEqs, resetEqs, params)
+function wireEvents(mdl, ~, eventEqs, resetEqs, params)
 %WIREEVENTS Wire event/reset logic (zero-crossing + integrator reset).
 %   Implements the event handling pattern:
 %     1. Event equation "h >= 0" -> Compare To Zero block (monitors h)
@@ -1680,7 +2039,7 @@ function wireEvents(mdl, m, eventEqs, resetEqs, params)
     end
 end
 
-function buildResetExpr(mdl, rst, icPort, params)
+function buildResetExpr(mdl, rst, icPort, ~)
 %BUILDRESETEXPR Build blocks to compute the reset IC value and wire to icPort.
 %   Handles:
 %     "-0.8*v"  -> Gain block with -0.8, input from v's integrator output

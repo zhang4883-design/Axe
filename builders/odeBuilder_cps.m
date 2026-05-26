@@ -426,6 +426,15 @@ function [mdl, chartObj] = odeBuilder_cps(modes, transitions, params, outputs, m
         end
     end
 
+    %% Phase 5b: Add source blocks for chart inputs (feeds chart input ports)
+    for i = 1:length(inputNames)
+        srcBlkName = ['u_' inputNames{i}];
+        add_block('simulink/Sources/Constant', [mdl '/' srcBlkName], ...
+            'Value', inputNames{i});
+        add_line(mdl, [srcBlkName '/1'], [chartName '/' num2str(i)], 'autorouting', 'smart');
+        fprintf('  Input source: %s -> %s port %d\n', srcBlkName, chartName, i);
+    end
+
     %% Phase 6: Add logging (ToWorkspace blocks outside chart)
     for i = 1:length(outputs)
         twsName = ['log_' outputs{i}];
@@ -659,19 +668,23 @@ function wire_state_outputs(statePath, outputs)
         end
     end
 
-    % For static modes (no integrators), wire any existing Constant blocks
-    % that match output names
+    % For static modes (no integrators), wire Constant blocks that match output names
     if isempty(integrators)
         constants = find_system(statePath, 'SearchDepth', 1, 'BlockType', 'Constant');
         for i = 1:length(existingOutports)
-            opName = get_param(existingOutports{i}, 'Name');
-            % Try to find a constant to wire
-            if i <= length(constants)
-                cName = get_param(constants{i}, 'Name');
-                try
-                    add_line(statePath, [cName '/1'], [opName '/1'], 'autorouting', 'smart');
-                catch ME
-                    builderConfig('warn', sprintf('CPS constant wire failed %s->%s: %s', cName, opName, ME.message));
+            outName = get_param(existingOutports{i}, 'Name');
+            % Strip '_out' suffix to get the variable name
+            varName = regexprep(outName, '_out$', '');
+            % Find matching Constant by name
+            for j = 1:length(constants)
+                cName = get_param(constants{j}, 'Name');
+                if strcmp(cName, varName)
+                    try
+                        add_line(statePath, [cName '/1'], [outName '/1'], 'autorouting', 'smart');
+                    catch ME
+                        builderConfig('warn', sprintf('CPS constant wire failed %s->%s: %s', cName, outName, ME.message));
+                    end
+                    break;
                 end
             end
         end
@@ -790,11 +803,22 @@ function replace_constants_with_inports(statePath, inputNames)
 %   port number so it connects to the chart-level input signal.
     for k = 1:length(inputNames)
         varName = inputNames{k};
+        % odeBuilder names input Constants with 'u_' prefix (e.g., 'u_F')
         constBlocks = find_system(statePath, 'SearchDepth', 1, ...
-            'BlockType', 'Constant', 'Name', varName);
+            'BlockType', 'Constant', 'Name', ['u_' varName]);
+        if isempty(constBlocks)
+            % Fallback: try bare name (legacy or Fcn-path models)
+            constBlocks = find_system(statePath, 'SearchDepth', 1, ...
+                'BlockType', 'Constant', 'Name', varName);
+        end
+        % Find the Inport that Stateflow auto-created for this chart Input
+        existingInport = find_system(statePath, 'SearchDepth', 1, ...
+            'BlockType', 'Inport', 'Name', varName);
+
         for c = 1:length(constBlocks)
             blk = constBlocks{c};
-            pos = get_param(blk, 'Position');
+            blkName = get_param(blk, 'Name');
+            blkPos = get_param(blk, 'Position');
             ph = get_param(blk, 'PortHandles');
 
             % Get the output line and its destinations
@@ -805,25 +829,32 @@ function replace_constants_with_inports(statePath, inputNames)
             end
             dstPorts = get_param(lineH, 'DstPortHandle');
 
-            % Delete all lines from this block
+            % Delete line from Constant
             delete_line(lineH);
 
             % Delete the Constant block
             delete_block(blk);
 
-            % Add Inport block with same name and position
-            inpBlk = [statePath '/' varName];
-            add_block('built-in/Inport', inpBlk, ...
-                'Position', pos, 'Port', num2str(k));
-
-            % Reconnect to original destinations
-            newPH = get_param(inpBlk, 'PortHandles');
-            for j = 1:length(dstPorts)
-                add_line(statePath, newPH.Outport(1), dstPorts(j), ...
-                    'autorouting', 'smart');
+            % Wire existing Stateflow-created Inport to the original destinations
+            if ~isempty(existingInport)
+                inpPH = get_param(existingInport{1}, 'PortHandles');
+                for j = 1:length(dstPorts)
+                    add_line(statePath, inpPH.Outport(1), dstPorts(j), ...
+                        'autorouting', 'smart');
+                end
+                fprintf('    Rewired %s -> existing Inport "%s"\n', blkName, varName);
+            else
+                % No Stateflow Inport exists — create one (shouldn't happen normally)
+                inpBlk = [statePath '/' varName];
+                add_block('built-in/Inport', inpBlk, ...
+                    'Position', blkPos, 'Port', num2str(k));
+                newPH = get_param(inpBlk, 'PortHandles');
+                for j = 1:length(dstPorts)
+                    add_line(statePath, newPH.Outport(1), dstPorts(j), ...
+                        'autorouting', 'smart');
+                end
+                fprintf('    Created Inport "%s" (port %d)\n', varName, k);
             end
-            fprintf('    Replaced %s/%s with Inport (port %d)\n', ...
-                statePath, varName, k);
         end
     end
 end
