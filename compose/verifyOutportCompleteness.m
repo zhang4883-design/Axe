@@ -1,10 +1,12 @@
 function [pass, missing] = verifyOutportCompleteness(mdl, spec)
-%VERIFYOUTPORTCOMPLETENESS Check that all states and scenario signals have outports.
+%VERIFYOUTPORTCOMPLETENESS Check that all states and scenario signals are accessible.
 %   [pass, missing] = verifyOutportCompleteness(mdl, spec)
 %
-%   After hierarchy creation (Phase 11), every integrator state and every
-%   signal in spec.scenario_signals must be accessible as a subsystem outport.
-%   Dead-end states (no outport) cannot be used for feedback or validation.
+%   After hierarchy creation, every integrator state and every signal in
+%   spec.scenario_signals must be accessible — either via a subsystem
+%   outport (for cross-subsystem feedback) or signal logging (for data
+%   capture). Top-level Outport blocks are NOT required; signal logging
+%   replaces them.
 %
 %   Inputs:
 %     mdl  — loaded Simulink model name

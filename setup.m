@@ -3,6 +3,7 @@
 
 skillDir = fileparts(mfilename('fullpath'));
 
+addpath(skillDir);
 addpath(fullfile(skillDir, 'builders'));
 addpath(fullfile(skillDir, 'compose'));
 addpath(fullfile(skillDir, 'validate'));

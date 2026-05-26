@@ -655,6 +655,70 @@ spec.alternative = 'Equation-based: Gain+Integrator+Derivative blocks';
 [blk, meta] = blocksetBuilder(spec, 'control_model');
 ```
 
+### Wrapping Vector-Port Blockset Blocks with Bus Interfaces
+
+Many blockset blocks have **vector ports** (e.g., Aerospace 6DOF takes Forces[3] and Moments[3] as vectors). When composing with odeBuilder components that produce scalar signals, a **bus wrapper** is needed at the subsystem boundary.
+
+Use `wrapBlocksetBlock` to automate this wrapping:
+
+```matlab
+%% Example: Wrap 6DOF (Euler Angles) with typed bus interfaces
+inBus.portIndex = 1;  % Not used when portMap is provided
+inBus.busName = 'ForcesAndMoments';
+inBus.elements = struct('name',{'Fx','Fy','Fz','Lroll','Mpitch','Nyaw'}, ...
+                        'dimensions',{1,1,1,1,1,1});
+inBus.portMap = {1, [1 2 3]; 2, [4 5 6]};  % Fx,Fy,Fz→port1; L,M,N→port2
+
+outBus.portIndex = [5 6 3 2];  % Which block output ports to pack
+outBus.busName = 'AircraftState';
+outBus.elements = struct('name',{'u','v','w','p','q','r','phi','theta','psi','x_e','y_e','z_e'}, ...
+                         'dimensions',{1,1,1,1,1,1,1,1,1,1,1,1});
+outBus.portMap = {5,[1 2 3]; 6,[4 5 6]; 3,[7 8 9]; 2,[10 11 12]};
+
+[mdl, ~, ~] = wrapBlocksetBlock('aerolib6dof/6DoF (Euler Angles)', ...
+    'Name', 'Dynamics_6DOF', ...
+    'Parameters', struct('Mass','65000','Inertia','eye(3)'), ...
+    'InputBuses', inBus, 'OutputBuses', outBus);
+```
+
+**Result pattern inside the wrapper model:**
+```
+[Inport: ForcesAndMoments] → BusSelector → Mux → [6DOF block port 1 (Forces)]
+                                         → Mux → [6DOF block port 2 (Moments)]
+[6DOF port 5 (Vb)] → Demux ─┐
+[6DOF port 6 (pqr)] → Demux ─┤→ BusCreator → [Outport: AircraftState]
+[6DOF port 3 (Euler)] → Demux─┤
+[6DOF port 2 (Xe)] → Demux ──┘
+```
+
+**When to use `wrapBlocksetBlock`:**
+- Blockset block has vector ports (Forces[3], Moments[3], state[12], etc.)
+- Composition model uses typed bus interfaces between subsystems
+- Need scalar-compatible bus elements flowing to/from vector-port blocks
+
+**When NOT needed:**
+- Blockset block already has scalar ports (PID controller, Transfer Fcn, etc.)
+- Direct scalar wiring is sufficient (no bus architecture)
+
+**Key fields in InputBuses/OutputBuses:**
+| Field | Description |
+|-------|-------------|
+| `.portIndex` | Which block port (1-based). For portMap mode, not directly used. |
+| `.busName` | Bus type name — becomes Simulink.Bus in workspace |
+| `.elements` | Struct array: `.name`, `.dimensions` (default 1) |
+| `.portMap` | Cell array `{blockPort, [elemIndices]; ...}` — maps ports to element groups |
+
+**Integration with `composeModel`:**
+
+After wrapping, the wrapped model's subsystem participates in bus composition via `internalizeBusInput` (input side) and `internalizeBusOutput` (output side). The composition pipeline:
+
+1. `wrapBlocksetBlock` builds a standalone model with bus Inports/Outports
+2. `composeModel` copies the wrapped subsystem into the top-level model
+3. `internalizeBusOutput` / `internalizeBusInput` restructures ports at subsystem boundaries
+4. Bus Selectors distribute signals to downstream consumers
+
+---
+
 ### blocksetBuilder vs addProgrammaticBlocks
 
 Both can add blocks, but they serve different roles in the pipeline:

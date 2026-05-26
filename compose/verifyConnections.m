@@ -59,10 +59,60 @@ for s = 1:numel(subs)
     end
 end
 
+%% Check: Empty subsystems (ports externally but nothing inside)
+for s = 1:numel(subs)
+    subName = get_param(subs{s}, 'Name');
+    % Skip MATLAB Function blocks — they have Stateflow content, not Simulink blocks
+    sfType = get_param(subs{s}, 'SFBlockType');
+    if ~isempty(sfType), continue; end
+    % Skip masked subsystems — content is hidden by design
+    if strcmp(get_param(subs{s}, 'Mask'), 'on'), continue; end
+
+    internalBlks = find_system(subs{s}, 'SearchDepth', 1, 'Type', 'block');
+    internalBlks(strcmp(internalBlks, subs{s})) = [];
+    if isempty(internalBlks)
+        subPH = get_param(subs{s}, 'PortHandles');
+        nIn = numel(subPH.Inport);
+        nOut = numel(subPH.Outport);
+        if nIn > 0 || nOut > 0
+            fprintf('  FAIL: %s is EMPTY (%d in, %d out externally but 0 blocks inside)\n', ...
+                subName, nIn, nOut);
+            allPass = false;
+        end
+    end
+end
+
+%% Check: Duplicate signals (external input already exists as internal Constant)
+for s = 1:numel(subs)
+    subName = get_param(subs{s}, 'Name');
+    subPH = get_param(subs{s}, 'PortHandles');
+    internalConsts = find_system(subs{s}, 'SearchDepth', 1, 'BlockType', 'Constant');
+    if isempty(internalConsts), continue; end
+    constNames = cellfun(@(b) lower(get_param(b, 'Name')), internalConsts, 'UniformOutput', false);
+
+    for p = 1:numel(subPH.Inport)
+        lh = get_param(subPH.Inport(p), 'Line');
+        if lh == -1, continue; end
+        srcH = get_param(lh, 'SrcPortHandle');
+        if srcH == -1, continue; end
+        srcBlk = get_param(srcH, 'Parent');
+        srcType = get_param(srcBlk, 'BlockType');
+        % Only flag if the external source is a Constant with same name as internal
+        if strcmp(srcType, 'Constant')
+            srcName = lower(get_param(srcBlk, 'Name'));
+            if any(strcmp(srcName, constNames))
+                inpName = getInportName(subs{s}, p);
+                fprintf('  WARN: %s.in(%d) [%s] fed by external Constant "%s" which also exists as internal Constant — redundant wiring\n', ...
+                    subName, p, inpName, get_param(srcBlk, 'Name'));
+            end
+        end
+    end
+end
+
 if allPass
     fprintf('Connection audit PASSED — all ports connected.\n');
 else
-    fprintf('Connection audit FAILED — fix before Phase 8.\n');
+    fprintf('Connection audit FAILED — fix before proceeding.\n');
 end
 
 end

@@ -1,6 +1,7 @@
-function nCreated = createHierarchy(mdl, c, m, cellEq, subsystems)
+function nCreated = createHierarchy(mdl, c, m, cellEq, subsystems, varargin)
 %CREATEHIERARCHY Create subsystems using the builder's computational graph.
 %   nCreated = createHierarchy(mdl, c, m, cellEq, subsystems)
+%   nCreated = createHierarchy(mdl, c, m, cellEq, subsystems, 'ExternalInputs', {'vds','we','TL'})
 %
 %   Uses the equation-to-block mapping from the builder's (odeBuilder)
 %   computational graph to partition the flat model into subsystems.
@@ -16,6 +17,12 @@ function nCreated = createHierarchy(mdl, c, m, cellEq, subsystems)
 %         .equations — numeric array of equation indices (1-based, into cellEq)
 %         .extras    — (optional) cell array of additional block names to include
 %                      (e.g., ToWorkspace loggers: {'Save_wr_out'})
+%
+%   Name-Value pairs:
+%     'ExternalInputs' — cell array of Constant block names that should NOT be
+%                        absorbed into subsystems. These stay at top level so
+%                        they can be replaced with source blocks (Step, Clock, etc.)
+%                        or serve as system-level inputs visible in the diagram.
 %
 %   Algorithm:
 %     1. For each equation, collect block handles via nodeListOfEq + nodeToBlock
@@ -40,6 +47,12 @@ function nCreated = createHierarchy(mdl, c, m, cellEq, subsystems)
 %     nCreated = createHierarchy(mdlName, c, m, cellEq, subs);
 
 nCreated = 0;
+
+% Parse optional arguments
+p = inputParser;
+p.addParameter('ExternalInputs', {}, @iscell);
+p.parse(varargin{:});
+externalInputs = p.Results.ExternalInputs;
 
 % Validate model is loaded
 try
@@ -165,7 +178,9 @@ end
 % Identify multi-owner parameter Constants — these get duplicated, not shared.
 % A "parameter Constant" is a Constant block whose Name is NOT auto-generated
 % (i.e., not 'constant', 'constant1', etc.) — it reads a workspace variable.
+% EXCEPTION: Constants in externalInputs stay at top level (not duplicated).
 multiOwnerParams = containers.Map('KeyType', 'double', 'ValueType', 'any');
+multiOwnerNames = containers.Map('KeyType', 'double', 'ValueType', 'char');
 allHandleKeys = handleToGroups.keys;
 for i = 1:numel(allHandleKeys)
     h = allHandleKeys{i};
@@ -175,8 +190,16 @@ for i = 1:numel(allHandleKeys)
             btype = get_param(h, 'BlockType');
             bname = get_param(h, 'Name');
             if strcmp(btype, 'Constant') && isempty(regexp(bname, '^constant\d*$', 'once'))
+                % Skip if this is an external input — it stays at top level
+                % odeBuilder names these with 'u_' prefix (e.g., 'u_vds')
+                if ~isempty(externalInputs) && ...
+                        (ismember(bname, externalInputs) || ...
+                         ismember(regexprep(bname, '^u_', ''), externalInputs))
+                    continue;
+                end
                 % Named parameter Constant used by multiple groups — duplicate it
                 multiOwnerParams(h) = groups;
+                multiOwnerNames(h) = bname;  % cache name before createSubsystem moves block
             end
         catch  % handle may be stale
         end
@@ -267,6 +290,21 @@ for g = 1:nGroups
     for eq = subsystems(g).equations
         if eq < 1 || eq > nEq, continue; end
         for h = eqHandles{eq}
+            % Skip external input Constants — they stay at top level
+            % odeBuilder names these with a 'u_' prefix (e.g., 'u_vds' for input 'vds')
+            if ~isempty(externalInputs)
+                try
+                    if strcmp(get_param(h, 'BlockType'), 'Constant')
+                        bname = get_param(h, 'Name');
+                        if ismember(bname, externalInputs) || ...
+                           ismember(regexprep(bname, '^u_', ''), externalInputs)
+                            continue;
+                        end
+                    end
+                catch
+                end
+            end
+
             groups = handleToGroups(h);
 
             if numel(groups) == 1
@@ -282,8 +320,11 @@ for g = 1:nGroups
                 if groups(1) == g
                     handles(end+1) = h; %#ok<AGROW>
                 end
+            elseif groups(1) == g
+                % Shared compute block — assign to producing (first) group.
+                % Other groups read its output via cross-subsystem wiring.
+                handles(end+1) = h; %#ok<AGROW>
             end
-            % Otherwise: shared non-parameter block — stays at top level
         end
     end
 
@@ -403,20 +444,14 @@ if multiOwnerParams.Count > 0
 
         % Find which subsystem got the original (the first group)
         origGroup = groups(1);
-        paramName = '';
-        try
-            paramName = get_param(h, 'Name');
-        catch
-            % Original was absorbed into a subsystem — get name from inside
-            for g = groups
-                innerBlks = find_system([mdl '/' subsystems(g).name], 'SearchDepth', 1, ...
-                    'BlockType', 'Constant');
-                for ib = 1:numel(innerBlks)
-                    % Check if this is our parameter
-                    bn = get_param(innerBlks{ib}, 'Name');
-                    if ~isempty(regexp(bn, '^constant\d*$', 'once')), continue; end
-                    % This could be it — we'll match by handle or name
-                end
+        % Use cached name (handle may be invalid after createSubsystem)
+        if multiOwnerNames.isKey(h)
+            paramName = multiOwnerNames(h);
+        else
+            try
+                paramName = get_param(h, 'Name');
+            catch
+                continue;  % Can't recover name — skip
             end
         end
         if isempty(paramName), continue; end

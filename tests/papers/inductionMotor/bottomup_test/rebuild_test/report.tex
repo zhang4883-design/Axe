@@ -1,0 +1,87 @@
+\documentclass[11pt]{article}
+\usepackage{graphicx, booktabs, hyperref, amsmath, geometry, xcolor, longtable, tabularx, array}
+\geometry{margin=1in}
+\title{Validation Report: induction\_motor\_dq}
+\author{xToSimV2 Pipeline (Fu Zhang, MathWorks)}
+\date{2026-05-19 17:50:25}
+\begin{document}
+\maketitle
+\vspace{-1em}
+\begin{quote}
+\textbf{Source:} Simulink/MATLAB Dynamic Induction Motor Model for Use as a Teaching and Research Tool
+\\ Leedy
+\\ \emph{IJSCE Vol.3 Issue-4, Sep. 2013}
+\end{quote}
+\begin{abstract}
+Dynamic model of the system. 4 physical subsystems (Flux Linkages, Current Algebra, Electromagnetic Torque, Mechanical Dynamics).
+\end{abstract}
+\section{Model Structure}
+\begin{table}[h]\centering\caption{Subsystem Decomposition}
+\begin{tabularx}{\textwidth}{l l l X r}\toprule
+Subsystem & Domain & Equations & Source & Report \\\midrule
+FluxLinkages & Electromagnetic &  & 28-31 &  \\
+CurrentAlgebra & Electrical &  & 15-18 &  \\
+ElectromagneticTorque & Electromagnetic &  & 19 &  \\
+MechanicalDynamics & Mechanical &  & 20 &  \\
+\bottomrule\end{tabularx}\end{table}
+\begin{figure}[h]\centering
+\includegraphics[width=\textwidth]{figures/model_toplevel.png}
+\caption{Top-level model}\end{figure}
+\section{Governing Equations}
+\section{Parameters}
+\begin{table}[h]\centering\caption{Model Parameters}
+\begin{tabular}{l c r l l}\toprule
+Parameter & Symbol & Value & Unit & Description \\\midrule
+ & $$ &  &  &  \\
+\bottomrule\end{tabular}\end{table}
+\section{Interconnections}
+\begin{table}[h]\centering\caption{Signal Routing}
+\begin{tabularx}{\textwidth}{l l l X}\toprule
+Source & Signal & Destination & Notes \\\midrule
+[input] we & we & FluxLinkages & External \\
+[input] vds & vds & FluxLinkages & External \\
+[input] vqs & vqs & FluxLinkages & External \\
+MechanicalDynamics & wr & FluxLinkages &  \\
+FluxLinkages & lamqs & CurrentAlgebra &  \\
+FluxLinkages & lamds & CurrentAlgebra &  \\
+FluxLinkages & lamqr & CurrentAlgebra &  \\
+FluxLinkages & lamdr & CurrentAlgebra &  \\
+CurrentAlgebra & ids & ElectromagneticTorque &  \\
+CurrentAlgebra & iqs & ElectromagneticTorque &  \\
+CurrentAlgebra & idr & ElectromagneticTorque &  \\
+CurrentAlgebra & iqr & ElectromagneticTorque &  \\
+ElectromagneticTorque & Te & MechanicalDynamics &  \\
+[input] TL & TL & MechanicalDynamics & External \\
+\bottomrule\end{tabularx}\end{table}
+\section{Comparison with Source}
+\section{Validation Results}
+\section{Simulation Results}
+\begin{figure}[h]\centering
+\includegraphics[width=0.9\textwidth]{figures/fig_fluxlinkages.png}
+\caption{Flux Linkages response}
+\end{figure}
+\begin{figure}[h]\centering
+\includegraphics[width=0.9\textwidth]{figures/fig_currentalgebra.png}
+\caption{Current Algebra response}
+\end{figure}
+\begin{figure}[h]\centering
+\includegraphics[width=0.9\textwidth]{figures/fig_electromagnetictorque.png}
+\caption{Electromagnetic Torque response}
+\end{figure}
+\begin{figure}[h]\centering
+\includegraphics[width=0.9\textwidth]{figures/fig_mechanicaldynamics.png}
+\caption{Mechanical Dynamics response}
+\end{figure}
+\clearpage
+\section{Overall Result}
+\textbf{No tests evaluated.}
+\section{Files}
+\begin{table}[h]\centering
+\begin{tabularx}{\textwidth}{l X}\toprule
+File & Description \\\midrule
+\texttt{report.html} & Validation report (HTML) \\
+\texttt{report.tex} & Validation report (LaTeX source) \\
+\texttt{report.pdf} & Validation report (PDF) \\
+\texttt{figures/} & Model screenshots and simulation plots \\
+\bottomrule\end{tabularx}\end{table}
+\end{document}

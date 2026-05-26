@@ -98,8 +98,18 @@ for si = 1:numel(allSubs)
     eqRef = '';
     eqLines = {};
 
-    if specMap.isKey(subName)
-        s = specMap(subName);
+    % Try exact match first, then strip equation_ref suffix "(XX)" for lookup
+    lookupName = subName;
+    if ~specMap.isKey(lookupName)
+        % Strip trailing " (equation_ref)" added by applyEquationRefs
+        stripped = regexprep(subName, '\s*\([^)]+\)$', '');
+        if specMap.isKey(stripped)
+            lookupName = stripped;
+        end
+    end
+
+    if specMap.isKey(lookupName)
+        s = specMap(lookupName);
         if isfield(s, 'equation_ref') && ~isempty(s.equation_ref)
             eqRef = s.equation_ref;
         end

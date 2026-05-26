@@ -14,6 +14,10 @@ function htmlFile = fillReport(outputDir, rpt)
 %     .author         — author line (default: 'xToSimV2 Pipeline')
 %     .source         — source citation (author, year, title, institution)
 %     .date           — date string (default: now)
+%     .start_time     — (optional) skill session start (e.g., '2026-05-25 14:28:03')
+%     .end_time       — (optional) auto-filled if missing (report generation time)
+%     .duration       — (optional) total skill session time (e.g., '8m 12s')
+%     .build_time     — (optional) executePlan build time (e.g., '3m 47s')
 %     .solver         — solver name (e.g., 'ode15s')
 %
 %     .introduction   — 1-3 sentence intro paragraph (char)
@@ -90,8 +94,16 @@ if nargin < 2, error('fillReport requires outputDir and rpt struct'); end
 if ~isfolder(outputDir), mkdir(outputDir); end
 if ~isfield(rpt, 'date'), rpt.date = datestr(now, 'yyyy-mm-dd HH:MM'); end %#ok<TNOW1,DATST>
 if ~isfield(rpt, 'author'), rpt.author = 'xToSimV2 Pipeline'; end
+% Auto-fill end_time if not provided (captures report generation timestamp)
+if ~isfield(rpt, 'end_time') || isempty(rpt.end_time)
+    rpt.end_time = datestr(now, 'yyyy-mm-dd HH:MM:SS'); %#ok<TNOW1,DATST>
+end
 
 figDir = fullfile(outputDir, 'figures');
+
+% Normalize image paths — strip leading 'figures/' if caller already included it.
+% fillReport always prepends 'figures/' in <img src>, so double-prefix is a common bug.
+rpt = normalizeFigurePaths(rpt);
 
 % Build HTML
 html = {};
@@ -104,11 +116,23 @@ html{end+1} = cssBlock();
 html{end+1} = '</style></head><body>';
 html{end+1} = '';
 
-% Title
+% Title and metadata
 html{end+1} = sprintf('<h1>%s</h1>', esc(rpt.title));
 html{end+1} = sprintf('<p><em>Built from: %s</em></p>', esc(rpt.source));
 html{end+1} = sprintf('<p><em>Author: %s</em></p>', esc(rpt.author));
-html{end+1} = sprintf('<p><em>Generated: %s by xToSimV2 pipeline</em></p>', esc(rpt.date));
+
+% Timing metadata line: "Generated: <date> | Session: <duration> | Build: <build_time>"
+timeParts = {sprintf('Generated: %s', esc(rpt.date))};
+if isfield(rpt, 'start_time') && ~isempty(rpt.start_time)
+    timeParts{end+1} = sprintf('Started: %s', esc(rpt.start_time));
+end
+if isfield(rpt, 'duration') && ~isempty(rpt.duration)
+    timeParts{end+1} = sprintf('Session: %s', esc(rpt.duration));
+end
+if isfield(rpt, 'build_time') && ~isempty(rpt.build_time)
+    timeParts{end+1} = sprintf('Build: %s', esc(rpt.build_time));
+end
+html{end+1} = sprintf('<p><em>%s</em></p>', strjoin(timeParts, ' &nbsp;|&nbsp; '));
 html{end+1} = '';
 
 % Overview image (cartoon/illustration) — before section numbering starts
@@ -144,17 +168,61 @@ end
 % Section: System Overview
 secNum = secNum + 1;
 html{end+1} = sprintf('<h2>%d. System Overview</h2>', secNum);
-if isfield(rpt, 'subsystems') && ~isempty(rpt.subsystems)
-    html{end+1} = sprintf('<p>The hierarchical model contains %d subsystems:</p>', numel(rpt.subsystems));
-    html{end+1} = '<ol>';
-    for i = 1:numel(rpt.subsystems)
-        ss = rpt.subsystems(i);
-        html{end+1} = sprintf('<li><b>%s</b> &mdash; %s</li>', esc(ss.name), esc(ss.eq_ref));
+if isfield(rpt, 'model_structure') && ~isempty(rpt.model_structure)
+    ms = rpt.model_structure;
+    html{end+1} = sprintf('<p>The hierarchical model contains %d subsystems:</p>', numel(ms));
+    html{end+1} = '<table>';
+    html{end+1} = '<tr><th>Subsystem</th><th>Physical Domain</th><th>Paper Eq.</th><th>Report Eq.</th></tr>';
+    for i = 1:numel(ms)
+        paperRef = '';
+        if isfield(ms, 'source') && ~isempty(ms(i).source)
+            paperRef = ms(i).source;
+        end
+        reportRef = '';
+        if isfield(ms, 'report_eq_ref') && ~isempty(ms(i).report_eq_ref)
+            reportRef = ms(i).report_eq_ref;
+        end
+        domain = '';
+        if isfield(ms, 'domain') && ~isempty(ms(i).domain)
+            domain = ms(i).domain;
+        end
+        html{end+1} = sprintf('<tr><td><b>%s</b></td><td>%s</td><td>%s</td><td>%s</td></tr>', ...
+            esc(ms(i).name), esc(domain), esc(paperRef), esc(reportRef));
     end
-    html{end+1} = '</ol>';
+    html{end+1} = '</table>';
+elseif isfield(rpt, 'subsystems') && ~isempty(rpt.subsystems)
+    % Fallback: use subsystems if model_structure not available
+    % Auto-detect available columns from struct fields
+    subs = rpt.subsystems;
+    hasBuilder = isfield(subs, 'builder') && any(~cellfun(@isempty, {subs.builder}));
+    hasDescription = isfield(subs, 'description') && any(~cellfun(@isempty, {subs.description}));
+    html{end+1} = sprintf('<p>The hierarchical model contains %d subsystems:</p>', numel(subs));
+    html{end+1} = '<table>';
+    hdr = '<tr><th>Subsystem</th>';
+    if hasDescription, hdr = [hdr '<th>Description</th>']; end
+    if hasBuilder, hdr = [hdr '<th>Builder</th>']; end
+    hdr = [hdr '<th>Paper Eq.</th></tr>'];
+    html{end+1} = hdr;
+    for i = 1:numel(subs)
+        ss = subs(i);
+        row = sprintf('<tr><td><b>%s</b></td>', esc(ss.name));
+        if hasDescription
+            desc = '';
+            if isfield(ss,'description') && ~isempty(ss.description), desc = ss.description; end
+            row = [row sprintf('<td>%s</td>', esc(desc))];
+        end
+        if hasBuilder
+            bld = '';
+            if isfield(ss,'builder') && ~isempty(ss.builder), bld = ss.builder; end
+            row = [row sprintf('<td>%s</td>', esc(bld))];
+        end
+        row = [row sprintf('<td>%s</td></tr>', esc(ss.eq_ref))];
+        html{end+1} = row;
+    end
+    html{end+1} = '</table>';
 end
 if isfield(rpt, 'signal_flow') && ~isempty(rpt.signal_flow)
-    html{end+1} = sprintf('<p>%s</p>', rpt.signal_flow);
+    html{end+1} = sprintf('<p><b>Signal flow:</b> %s</p>', rpt.signal_flow);
 end
 html{end+1} = '';
 
@@ -600,4 +668,53 @@ css = [...
     '.pass { color: #28a745; font-weight: bold; }' newline ...
     '.close { color: #ffc107; font-weight: bold; }' newline ...
     '.fail { color: #dc3545; font-weight: bold; }' newline];
+end
+
+% =========================================================================
+function rpt = normalizeFigurePaths(rpt)
+%NORMALIZEFIGUREPATHS Strip leading 'figures/' from image paths in rpt struct.
+%   fillReport always prepends 'figures/' when writing <img src>, so if the
+%   caller already included 'figures/' in the filename, the result would be
+%   'figures/figures/file.png'. This strips the prefix from all known fields.
+
+    rpt = stripField(rpt, 'model_figure');
+    if isfield(rpt, 'overview_image') && isstruct(rpt.overview_image)
+        rpt.overview_image = stripField(rpt.overview_image, 'file');
+    end
+    if isfield(rpt, 'schematic') && isstruct(rpt.schematic)
+        rpt.schematic = stripField(rpt.schematic, 'file');
+    end
+    if isfield(rpt, 'tests')
+        for i = 1:numel(rpt.tests)
+            rpt.tests(i) = stripField(rpt.tests(i), 'figure');
+            if isfield(rpt.tests(i), 'figures') && ~isempty(rpt.tests(i).figures)
+                figs = rpt.tests(i).figures;
+                if ischar(figs), figs = {figs}; end
+                for fi = 1:numel(figs)
+                    figs{fi} = stripFigPrefix(figs{fi});
+                end
+                rpt.tests(i).figures = figs;
+            end
+        end
+    end
+    if isfield(rpt, 'subsystem_validation')
+        for i = 1:numel(rpt.subsystem_validation)
+            rpt.subsystem_validation(i) = stripField(rpt.subsystem_validation(i), 'figure');
+        end
+    end
+    if isfield(rpt, 'sensitivity_meta') && isstruct(rpt.sensitivity_meta)
+        rpt.sensitivity_meta = stripField(rpt.sensitivity_meta, 'figure');
+    end
+end
+
+function s = stripField(s, fieldName)
+    if isfield(s, fieldName) && ~isempty(s.(fieldName)) && ischar(s.(fieldName))
+        s.(fieldName) = stripFigPrefix(s.(fieldName));
+    end
+end
+
+function f = stripFigPrefix(f)
+    if startsWith(f, 'figures/') || startsWith(f, 'figures\')
+        f = f(9:end);
+    end
 end

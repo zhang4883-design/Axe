@@ -76,7 +76,7 @@ assert(bdIsLoaded(mdl), 'buildOdeInterface:notLoaded', 'Model "%s" is not loaded
 inportBlks = find_system(mdl, 'SearchDepth', 1, 'BlockType', 'Inport');
 nExistingInputs = numel(inportBlks);
 
-inputPorts = struct('name',{}, 'type',{}, 'unit',{}, 'port_index',{}, 'domain',{}, 'port_id',{});
+inputPorts = struct('name',{}, 'type',{}, 'unit',{}, 'port_index',{}, 'domain',{}, 'port_id',{}, 'description',{});
 idx = 0;
 for i = 1:nExistingInputs
     blkName = get_param(inportBlks{i}, 'Name');
@@ -88,23 +88,32 @@ for i = 1:nExistingInputs
     inputPorts(idx).port_index = portNum;
     inputPorts(idx).domain = '';
     inputPorts(idx).port_id = '';
+    inputPorts(idx).description = '';
 end
 
 %% Add ExternalInputs (Constant blocks that will become dynamic inputs)
 % These are variables like 'F', 'T_load' that odeBuilder made as Constant
 % blocks but which will be driven by other components in composition.
+INPUT_PREFIX = 'u_';
 for i = 1:numel(extInputs)
     varName = extInputs{i};
-    % Verify the Constant block exists
+    % Verify the Constant block exists (try multiple naming conventions)
     constBlks = find_system(mdl, 'SearchDepth', 1, 'BlockType', 'Constant', 'Name', varName);
+    if isempty(constBlks)
+        % Try with u_ prefix (odeBuilder marks undeclared RHS vars this way)
+        constBlks = find_system(mdl, 'SearchDepth', 1, 'BlockType', 'Constant', 'Name', [INPUT_PREFIX varName]);
+    end
     if isempty(constBlks)
         % Try with suffix (odeBuilder appends '1' sometimes)
         constBlks = find_system(mdl, 'SearchDepth', 1, 'BlockType', 'Constant', 'Name', [varName '1']);
-        if isempty(constBlks)
-            warning('buildOdeInterface:notFound', ...
-                'ExternalInput "%s" not found as Constant block in %s', varName, mdl);
-            continue;
-        end
+    end
+    if isempty(constBlks)
+        constBlks = find_system(mdl, 'SearchDepth', 1, 'BlockType', 'Constant', 'Name', [INPUT_PREFIX varName '1']);
+    end
+    if isempty(constBlks)
+        warning('buildOdeInterface:notFound', ...
+            'ExternalInput "%s" not found as Constant block in %s', varName, mdl);
+        continue;
     end
     idx = idx + 1;
     inputPorts(idx).name = varName;
@@ -113,29 +122,63 @@ for i = 1:numel(extInputs)
     inputPorts(idx).port_index = idx;  % sequential after existing inports
     inputPorts(idx).domain = '';
     inputPorts(idx).port_id = '';
+    inputPorts(idx).description = '';
+end
+
+%% Warn about orphan u_ prefixed Constants (undeclared external inputs)
+% odeBuilder marks RHS variables that aren't states or params with u_ prefix.
+% If any remain that weren't declared in ExternalInputs, warn — this indicates
+% either a missing ExternalInputs declaration or wrong equation form.
+allConsts = find_system(mdl, 'SearchDepth', 1, 'BlockType', 'Constant');
+orphanVars = {};
+for ci = 1:numel(allConsts)
+    constName = get_param(allConsts{ci}, 'Name');
+    if ~startsWith(constName, INPUT_PREFIX), continue; end
+    varName = constName(numel(INPUT_PREFIX)+1:end);
+    % Check if already registered
+    alreadyRegistered = false;
+    for ri = 1:numel(inputPorts)
+        if strcmp(inputPorts(ri).name, varName)
+            alreadyRegistered = true;
+            break;
+        end
+    end
+    if ~alreadyRegistered
+        orphanVars{end+1} = varName; %#ok<AGROW>
+    end
+end
+if ~isempty(orphanVars)
+    warning('buildOdeInterface:orphanInputs', ...
+        'Component "%s" has undeclared u_ inputs: {%s}. These are NOT exposed as interface ports. Fix ExternalInputs or use substituted equations.', ...
+        componentName, strjoin(orphanVars, ', '));
 end
 
 %% Discover Outport blocks (explicit algebraic outputs)
 outportBlks = find_system(mdl, 'SearchDepth', 1, 'BlockType', 'Outport');
 nOutports = numel(outportBlks);
 
-outputPorts = struct('name',{}, 'type',{}, 'unit',{}, 'port_index',{}, 'domain',{}, 'port_id',{});
+outputPorts = struct('name',{}, 'type',{}, 'unit',{}, 'port_index',{}, 'domain',{}, 'port_id',{}, 'description',{});
 outIdx = 0;
 for i = 1:nOutports
     blkName = get_param(outportBlks{i}, 'Name');
     portNum = str2double(get_param(outportBlks{i}, 'Port'));
-    % Filter by ExternalOutputs if specified.
-    % odeBuilder appends 'out' suffix to algebraic output ports (e.g., Fxt -> Fxtout),
-    % so also check if the name with 'out' stripped matches extOutputs.
+    % odeBuilder naming conventions for outport blocks:
+    %   - Fcn mode: '<name>_out' (e.g., Fxt_out)
+    %   - Classic mode: '<name>out' (e.g., Fxtout)
+    % Strip these suffixes to get the base signal name.
+    baseName = regexprep(blkName, '_out$', '');  % strip '_out' first (Fcn mode)
+    if strcmp(baseName, blkName)
+        baseName = regexprep(blkName, 'out$', '');  % then try bare 'out' (classic)
+    end
+    % Filter by ExternalOutputs if specified
     if ~isempty(extOutputs)
-        baseName = regexprep(blkName, 'out$', '');  % strip trailing 'out'
         if ~ismember(blkName, extOutputs) && ~ismember(baseName, extOutputs)
             continue;
         end
-        % Use the matched extOutputs name for a cleaner interface
-        if ismember(baseName, extOutputs)
-            blkName = baseName;
-        end
+    end
+    % Use base name (suffix stripped) for clean interface naming
+    if ~strcmp(baseName, blkName)
+        blkName = baseName;
     end
     outIdx = outIdx + 1;
     outputPorts(outIdx).name = blkName;
@@ -144,6 +187,7 @@ for i = 1:nOutports
     outputPorts(outIdx).port_index = outIdx;
     outputPorts(outIdx).domain = '';
     outputPorts(outIdx).port_id = '';
+    outputPorts(outIdx).description = '';
 end
 
 %% Discover Integrator blocks (state outputs)
@@ -172,6 +216,7 @@ for i = 1:nStates
     outputPorts(outIdx).port_index = outIdx;
     outputPorts(outIdx).domain = '';
     outputPorts(outIdx).port_id = '';
+    outputPorts(outIdx).description = '';
 end
 
 %% Build standardized interface

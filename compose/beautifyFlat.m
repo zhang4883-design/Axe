@@ -19,7 +19,8 @@ function beautifyFlat(blkPath, varargin)
 %   Rule 2: HIGH-FANOUT SIGNALS USE A TWO-LEVEL COMB PATTERN.
 %     For 3+ destinations from one source port:
 %       - ONE visible junction at the autorouter exit (srcX+25, trunkY)
-%       - Above-trunk dests (Y < trunkY): branch UP from junction, then right
+%       - Above-trunk dests (Y < trunkY): branch UP from junction, then
+%       rightnow
 %       - On-trunk dests (same Y): straight horizontal from junction
 %       - Below-trunk dests (Y > trunkY+30): share a SINGLE below-rail at the
 %         Y of the farthest-X below-trunk destination. One vertical drop from
@@ -92,52 +93,98 @@ if ~isempty(simscapeBlks)
     return;
 end
 
-%% Pass 1: Baseline layout via arrangeSystem
-if doBaseline
-    try
-        Simulink.BlockDiagram.arrangeSystem(blkPath);
-    catch
+% Detect if we're at the model root level (top-level diagram).
+% At root level, layoutSignalFlow owns block positioning — beautifyFlat should
+% only recurse into subsystems without moving top-level blocks around.
+isRootLevel = strcmp(blkPath, bdroot(blkPath));
+
+%% Pass 1: Baseline layout via arrangeSystem (skip if already signal-flow)
+if doBaseline && ~isRootLevel
+    if ~isAlreadySignalFlow(blkPath)
+        try
+            Simulink.BlockDiagram.arrangeSystem(blkPath);
+        catch
+        end
     end
 end
 
-%% Pass 1b: Reorder Sum block signs so forward-chain signal is on middle port.
-%  For a 3-input Sum, the middle port aligns with the outport Y. Putting the
-%  main (positive/forward) signal there makes it a straight through-line.
-nSumReorder = reorderSumForStraightThrough(blkPath);
+if ~isRootLevel
+    %% Pass -1: Enforce Inport/Outport edge positioning (AFTER arrangeSystem).
+    %  HARD RULE: Inport blocks always on the left edge, Outport blocks always
+    %  on the right edge. Must run after Baseline (arrangeSystem) so we can read
+    %  the final consumer positions to align Inport Y with their destinations.
+    enforcePortEdgePositions(blkPath);
 
-%% Pass 2: Move sources near consumers (conservative — only if far away)
-nMoved = moveSourcesNearConsumers(blkPath);
+    %% Pass 0: Chain alignment — detect main signal chain, align horizontally.
+    %  Finds the longest forward path from any Inport to any Outport. Aligns
+    %  all blocks on that chain to a single Y level (determined by the junction
+    %  block with most connections). Secondary inputs (constants) move above/below.
+    nChainAlign = alignMainChain(blkPath);
 
-%% Pass 3: Position fan-out taps near their source (reduce junction clutter)
-[nFanout, fanoutMoved] = positionFanoutTapsNearSource(blkPath);
+    %% Pass 0b: Name cleanup — hide names that overlap port lines.
+    %  Sum/Product blocks: always hide (signs/symbol visible on face).
+    %  Other blocks: if name below and a port exits below block, flip to above.
+    nNameFix = fixNamePortOverlap(blkPath);
 
-%% Pass 4: Move single-in/single-out computation blocks near consumer
-nCompMoved = moveComputationNearConsumer(blkPath, fanoutMoved);
+    %% Pass 1b: Reorder Sum block signs so forward-chain signal is on middle port.
+    %  For a 3-input Sum, the middle port aligns with the outport Y. Putting the
+    %  main (positive/forward) signal there makes it a straight through-line.
+    nSumReorder = reorderSumForStraightThrough(blkPath);
 
-%% Pass 5: Insert Terminators on unused outports
-nTerms = insertTerminators(blkPath);
+    %% Pass 2: Move sources near consumers (conservative — only if far away)
+    nMoved = moveSourcesNearConsumers(blkPath);
 
-%% Pass 6: Clean dangling lines
-nCleaned = cleanDanglingLines(blkPath);
+    %% Pass 3: Position fan-out taps near their source (reduce junction clutter)
+    [nFanout, fanoutMoved] = positionFanoutTapsNearSource(blkPath);
 
-%% Pass 7: Align connected blocks vertically (eliminate diagonal lines)
-nAligned = alignConnectedBlocks(blkPath);
+    %% Pass 4: Move single-in/single-out computation blocks near consumer
+    nCompMoved = moveComputationNearConsumer(blkPath, fanoutMoved);
 
-%% Pass 8+9: Atomic reroute — single-dst lines get smart routing,
-%%           multi-dst (3+) lines get comb-pattern routing (X-sorted add_line order)
-[nRouted, nComb] = rerouteAllLines(blkPath);
+    %% Pass 5: Insert Terminators on unused outports
+    nTerms = insertTerminators(blkPath);
 
-%% Pass 10: Final alignment — eliminate small vertical jogs introduced by earlier passes.
-%  Earlier passes (source moving, fanout positioning, computation moving) can shift
-%  blocks and create small Y offsets (5-50px) between connected ports that should be
-%  straight horizontal lines. This FINAL pass sweeps all single-dest lines and nudges
-%  the downstream block to align its inport Y with the source outport Y.
-%  Rule: straight horizontal lines are ALWAYS preferred over lines with small bends.
-nFinalAlign = finalAlignForStraightLines(blkPath);
+    %% Pass 6: Clean dangling lines
+    nCleaned = cleanDanglingLines(blkPath);
 
-if verbose
-    fprintf('beautifyFlat: %s — sumReorder %d, moved %d sources, %d fanout taps, %d compute, aligned %d, +%d terminators, cleaned %d lines, routed %d, comb %d, final-align %d.\n', ...
-        blkPath, nSumReorder, nMoved, nFanout, nCompMoved, nAligned, nTerms, nCleaned, nRouted, nComb, nFinalAlign);
+    %% Pass 7: Align connected blocks vertically (eliminate diagonal lines)
+    %  Only run if earlier passes changed something (avoids fight with Pass 10 on reruns)
+    if nSumReorder + nMoved + nFanout + nCompMoved > 0
+        nAligned = alignConnectedBlocks(blkPath);
+    else
+        nAligned = 0;
+    end
+
+    %% Pass 8+9: Atomic reroute — single-dst lines get smart routing,
+    %%           multi-dst (3+) lines get comb-pattern routing (X-sorted add_line order)
+    [nRouted, nComb] = rerouteAllLines(blkPath);
+
+    %% Pass 8b: Reorder inports to reduce line crossings.
+    %  Same logic as layoutSignalFlow Step 4b but works without an explicit chain.
+    %  For each block with >=2 inports where some come from the left (forward)
+    %  and some from the right (feedback), reorder so forward ports are on top
+    %  and feedback ports on bottom. Only applies if crossing count decreases.
+    nCrossReorder = reorderInportsForCrossings(blkPath);
+
+    %% Pass 10: Final alignment — eliminate small vertical jogs introduced by earlier passes.
+    %  Earlier passes (source moving, fanout positioning, computation moving) can shift
+    %  blocks and create small Y offsets (5-50px) between connected ports that should be
+    %  straight horizontal lines. This FINAL pass sweeps all single-dest lines and nudges
+    %  the downstream block to align its inport Y with the source outport Y.
+    %  Rule: straight horizontal lines are ALWAYS preferred over lines with small bends.
+    if nChainAlign + nNameFix + nSumReorder + nMoved + nFanout + nCompMoved + nRouted + nComb + nCrossReorder > 0
+        nFinalAlign = finalAlignForStraightLines(blkPath);
+    else
+        nFinalAlign = 0;
+    end
+
+    if verbose
+        fprintf('beautifyFlat: %s — chain %d, nameFix %d, sumReorder %d, moved %d sources, %d fanout taps, %d compute, aligned %d, +%d terminators, cleaned %d lines, routed %d, comb %d, crossReorder %d, final-align %d.\n', ...
+            blkPath, nChainAlign, nNameFix, nSumReorder, nMoved, nFanout, nCompMoved, nAligned, nTerms, nCleaned, nRouted, nComb, nCrossReorder, nFinalAlign);
+    end
+else
+    if verbose
+        fprintf('beautifyFlat: %s — skipping top-level passes (layoutSignalFlow owns this level).\n', blkPath);
+    end
 end
 
 %% Recurse into child subsystems
@@ -159,6 +206,573 @@ if doRecurse
     end
 end
 
+end
+
+%% ===================================================================
+%  BASELINE SKIP HEURISTIC
+%  ===================================================================
+
+function skip = isAlreadySignalFlow(blkPath)
+%ISALREADYSIGNALFLOW True if blocks are already in left-to-right signal-flow order.
+%   Checks whether the longest forward path (Inport → ... → Outport) has
+%   monotonically increasing X coordinates. If so, arrangeSystem would destroy
+%   a good layout — skip it.
+%
+%   Heuristic: trace each Inport forward (BFS, max 20 hops). If >=80% of
+%   forward edges have srcX < dstX, the layout is already signal-flow.
+
+    skip = false;
+    allBlks = find_system(blkPath, 'SearchDepth', 1, 'Type', 'block');
+    allBlks(strcmp(allBlks, blkPath)) = [];
+    if numel(allBlks) < 3, return; end  % trivial — let arrangeSystem handle
+
+    nForward = 0;  % edges where src.X < dst.X
+    nBackward = 0; % edges where src.X >= dst.X
+
+    for bi = 1:numel(allBlks)
+        ph = get_param(allBlks{bi}, 'PortHandles');
+        srcPos = get_param(allBlks{bi}, 'Position');
+        srcXright = srcPos(3);  % right edge of source block
+        for oi = 1:numel(ph.Outport)
+            ln = get_param(ph.Outport(oi), 'Line');
+            if ln == -1, continue; end
+            dstPorts = get_param(ln, 'DstPortHandle');
+            for di = 1:numel(dstPorts)
+                if dstPorts(di) == -1, continue; end
+                dstBlk = get_param(dstPorts(di), 'Parent');
+                dstPos = get_param(dstBlk, 'Position');
+                dstXleft = dstPos(1);  % left edge of dest block
+                if srcXright <= dstXleft
+                    nForward = nForward + 1;
+                else
+                    nBackward = nBackward + 1;
+                end
+            end
+        end
+    end
+
+    totalEdges = nForward + nBackward;
+    if totalEdges == 0, return; end
+
+    forwardRatio = nForward / totalEdges;
+    skip = (forwardRatio >= 0.80);
+end
+
+%% ===================================================================
+%  PASS -1: ENFORCE INPORT/OUTPORT EDGE POSITIONS
+%  ===================================================================
+
+function enforcePortEdgePositions(blkPath)
+%ENFORCEPORTEDGEPOSITIONS Move Inport blocks to left edge, Outport blocks to right edge.
+%   HARD RULE: Inport blocks are always on the left, Outport blocks always on the right.
+%   arrangeSystem often places them near their consumers, which violates signal-flow
+%   convention and creates confusing backward-flowing lines.
+%
+%   Y placement: each port is placed at the Y coordinate of its first consumer
+%   (for Inports) or source (for Outports), so lines are short and horizontal.
+
+    % Find bounds of all non-port blocks to determine left/right edges
+    allBlks = find_system(blkPath, 'SearchDepth', 1, 'Type', 'block');
+    inportBlks = find_system(blkPath, 'SearchDepth', 1, 'BlockType', 'Inport');
+    outportBlks = find_system(blkPath, 'SearchDepth', 1, 'BlockType', 'Outport');
+
+    % Collect positions of non-port blocks to find diagram extent
+    nonPortBlks = setdiff(allBlks, [inportBlks; outportBlks]);
+    if isempty(nonPortBlks), return; end
+
+    positions = zeros(numel(nonPortBlks), 4);
+    for i = 1:numel(nonPortBlks)
+        positions(i,:) = get_param(nonPortBlks{i}, 'Position');
+    end
+    xMin = min(positions(:,1));
+    xMax = max(positions(:,3));
+
+    % --- Place Inports on left edge at consumer Y ---
+    nIn = numel(inportBlks);
+    if nIn > 0
+        targetYs = zeros(1, nIn);
+        consumerXs = zeros(1, nIn);  % track leftmost consumer X per inport
+        portNums = zeros(1, nIn);
+        for i = 1:nIn
+            portNums(i) = str2double(get_param(inportBlks{i}, 'Port'));
+            % Find Y and X of first consumer (block this Inport feeds)
+            ph = get_param(inportBlks{i}, 'PortHandles');
+            targetY = NaN;
+            consX = NaN;
+            if ~isempty(ph.Outport)
+                lineH = get_param(ph.Outport(1), 'Line');
+                if lineH ~= -1
+                    dstPorts = get_param(lineH, 'DstPortHandle');
+                    if ~isempty(dstPorts) && dstPorts(1) ~= -1
+                        dstPos = get_param(dstPorts(1), 'Position');
+                        targetY = dstPos(2);  % Y of destination port
+                        consX = dstPos(1);    % X of destination port
+                    end
+                end
+            end
+            targetYs(i) = targetY;
+            consumerXs(i) = consX;
+        end
+        % Place inports so their output port is 30px left of the leftmost consumer.
+        % Standard Inport width = 30. Output port is at right edge + ~5px.
+        % So: inX + 30 + 5 + 30 = min(consumerXs)  =>  inX = min(consumerXs) - 65
+        knownXs = consumerXs(~isnan(consumerXs));
+        if isempty(knownXs)
+            inX = xMin - 70;
+        else
+            inX = min(knownXs) - 65;
+        end
+
+        % For ports where consumer Y is unknown, use midpoint of known ones
+        knownYs = targetYs(~isnan(targetYs));
+        if isempty(knownYs)
+            fallbackY = (min(positions(:,2)) + max(positions(:,4))) / 2;
+        else
+            fallbackY = mean(knownYs);
+        end
+        targetYs(isnan(targetYs)) = fallbackY;
+
+        % Sort by TARGET Y (consumer position), not port number.
+        % Ports must be placed top-to-bottom by where their consumers are,
+        % regardless of port numbering. This avoids multi-turn lines.
+        [sortedYs, sortIdx] = sort(targetYs);
+
+        % Enforce minimum spacing on the Y-sorted order
+        minSpacing = 30;
+        for i = 2:nIn
+            if sortedYs(i) - sortedYs(i-1) < minSpacing
+                sortedYs(i) = sortedYs(i-1) + minSpacing;
+            end
+        end
+
+        for i = 1:nIn
+            blk = inportBlks{sortIdx(i)};
+            % Standard Inport size: 30x14 (matches Simulink default)
+            w = 30; h = 14;
+            newY = sortedYs(i) - h/2;
+            set_param(blk, 'Position', [inX, newY, inX+w, newY+h]);
+            % Force orientation=right so output port faces right (signal flow)
+            set_param(blk, 'Orientation', 'right');
+        end
+    end
+
+    % --- Place Outports on right edge at source Y ---
+    nOut = numel(outportBlks);
+    if nOut > 0
+        targetYs = zeros(1, nOut);
+        sourceXs = zeros(1, nOut);  % track rightmost source X per outport
+        portNums = zeros(1, nOut);
+        for i = 1:nOut
+            portNums(i) = str2double(get_param(outportBlks{i}, 'Port'));
+            % Find Y and X of source (block feeding this Outport)
+            pc = get_param(outportBlks{i}, 'PortConnectivity');
+            targetY = NaN;
+            srcX = NaN;
+            if ~isempty(pc) && ~isempty(pc(1).SrcBlock) && pc(1).SrcBlock > 0
+                srcPos = get_param(pc(1).SrcBlock, 'Position');
+                targetY = (srcPos(2) + srcPos(4)) / 2;
+                srcX = srcPos(3);  % right edge of source block
+            end
+            targetYs(i) = targetY;
+            sourceXs(i) = srcX;
+        end
+        % Place outports so their input port is 30px right of the rightmost source.
+        % Source X is the right edge of the source block (output port ~at that X).
+        % Outport input port is at block left edge - ~5px offset.
+        % So: sourceX + 30 + 5 = outX  =>  outX = max(sourceXs) + 35
+        knownXs = sourceXs(~isnan(sourceXs));
+        if isempty(knownXs)
+            outX = xMax + 50;
+        else
+            outX = max(knownXs) + 35;
+        end
+
+        knownYs = targetYs(~isnan(targetYs));
+        if isempty(knownYs)
+            fallbackY = (min(positions(:,2)) + max(positions(:,4))) / 2;
+        else
+            fallbackY = mean(knownYs);
+        end
+        targetYs(isnan(targetYs)) = fallbackY;
+
+        % Sort by TARGET Y (source position), not port number
+        [sortedYs, sortIdx] = sort(targetYs);
+        minSpacing = 30;
+        for i = 2:nOut
+            if sortedYs(i) - sortedYs(i-1) < minSpacing
+                sortedYs(i) = sortedYs(i-1) + minSpacing;
+            end
+        end
+
+        for i = 1:nOut
+            blk = outportBlks{sortIdx(i)};
+            % Standard Outport size: 30x14 (matches Simulink default)
+            w = 30; h = 14;
+            newY = sortedYs(i) - h/2;
+            set_param(blk, 'Position', [outX, newY, outX+w, newY+h]);
+            set_param(blk, 'Orientation', 'right');
+        end
+    end
+
+    % --- Resolve overlaps between port blocks and other blocks ---
+    % After placing Inports/Outports, check if they overlap any other block
+    % in the same X zone. Push the non-port block away (up or down).
+    portBlkPaths = [inportBlks(:); outportBlks(:)];
+    allBlks = find_system(blkPath, 'SearchDepth', 1, 'Type', 'block');
+    allBlks(strcmp(allBlks, blkPath)) = [];  % remove subsystem itself
+    % Exclude port blocks from "other" set
+    otherBlks = setdiff(allBlks, portBlkPaths);
+    PAD = 10;  % minimum gap between port block and neighbor
+    for pi = 1:numel(portBlkPaths)
+        pPos = get_param(portBlkPaths{pi}, 'Position');
+        for oi = 1:numel(otherBlks)
+            oPos = get_param(otherBlks{oi}, 'Position');
+            % Check overlap (with padding)
+            if pPos(1) < oPos(3)+PAD && pPos(3) > oPos(1)-PAD && ...
+               pPos(2) < oPos(4)+PAD && pPos(4) > oPos(2)-PAD
+                % Overlap detected — push the other block away vertically
+                pCenterY = (pPos(2) + pPos(4)) / 2;
+                oCenterY = (oPos(2) + oPos(4)) / 2;
+                oH = oPos(4) - oPos(2);
+                if oCenterY <= pCenterY
+                    % Other block is above or same — push it up
+                    newTop = pPos(2) - PAD - oH;
+                    set_param(otherBlks{oi}, 'Position', [oPos(1), newTop, oPos(3), newTop+oH]);
+                else
+                    % Other block is below — push it down
+                    newTop = pPos(4) + PAD;
+                    set_param(otherBlks{oi}, 'Position', [oPos(1), newTop, oPos(3), newTop+oH]);
+                end
+            end
+        end
+    end
+end
+
+%% ===================================================================
+%  PASS 0: CHAIN ALIGNMENT
+%  ===================================================================
+
+function nMoved = alignMainChain(blkPath)
+%ALIGNMAINCHAIN Detect the main signal chain and align it horizontally.
+%   Finds the longest forward path from any Inport to any Outport using BFS.
+%   Aligns all blocks on the chain to a single Y level (determined by the
+%   first multi-input block on the chain, typically a Sum or Product junction).
+%   Secondary inputs (Constants, single-output sources not on chain) are moved
+%   above or below the chain with a short vertical stub.
+%
+%   Only moves blocks if they're >10px off the chain Y (avoids fighting with
+%   arrangeSystem when layout is already close).
+
+    nMoved = 0;
+    srcTypes = {'Constant', 'Step', 'FromWorkspace', 'Clock'};
+
+    % Find all Inport blocks (chain starting points)
+    inports = find_system(blkPath, 'SearchDepth', 1, 'BlockType', 'Inport');
+    if isempty(inports), return; end
+
+    allBlocks = find_system(blkPath, 'SearchDepth', 1, 'Type', 'block');
+    allBlocks = allBlocks(~strcmp(allBlocks, blkPath));
+    if numel(allBlocks) < 3, return; end  % too simple to need chain alignment
+
+    % BFS from each inport to find longest path to an Outport
+    bestPath = {};
+    bestLen = 0;
+    bestHasIntegrator = false;
+
+    for startIdx = 1:numel(inports)
+        queue = {{inports{startIdx}}};
+        while ~isempty(queue)
+            curPath = queue{1};
+            queue(1) = [];
+            curBlk = curPath{end};
+
+            ph = get_param(curBlk, 'PortHandles');
+            extended = false;
+            for op = 1:numel(ph.Outport)
+                lineH = get_param(ph.Outport(op), 'Line');
+                if lineH == -1, continue; end
+                dstPorts = get_param(lineH, 'DstPortHandle');
+                for dp = 1:numel(dstPorts)
+                    if dstPorts(dp) == -1, continue; end
+                    nextBlk = get_param(dstPorts(dp), 'Parent');
+                    if ~startsWith(nextBlk, [blkPath '/']), continue; end
+                    if any(strcmp(curPath, nextBlk)), continue; end
+                    newPath = [curPath, {nextBlk}];
+                    queue{end+1} = newPath; %#ok<AGROW>
+                    extended = true;
+                end
+                if ~isempty(queue) && numel(queue) > 200
+                    break;  % safety: limit BFS for large subsystems
+                end
+            end
+
+            % Check if this path is the best
+            pathLen = numel(curPath);
+            hasInt = any(cellfun(@(b) strcmp(get_param(b,'BlockType'),'Integrator'), curPath));
+            isBetter = pathLen > bestLen || ...
+                       (pathLen == bestLen && hasInt && ~bestHasIntegrator);
+            if isBetter
+                bestLen = pathLen;
+                bestPath = curPath;
+                bestHasIntegrator = hasInt;
+            end
+        end
+    end
+
+    if bestLen < 3, return; end  % chain too short to matter
+
+    % Determine chain Y: use the output Y of the first multi-input block on chain
+    % (junction point where signals merge — this is the natural "signal level")
+    chainY = [];
+    for i = 1:numel(bestPath)
+        ph = get_param(bestPath{i}, 'PortHandles');
+        if numel(ph.Inport) >= 2 && ~isempty(ph.Outport)
+            outPos = get_param(ph.Outport(1), 'Position');
+            chainY = outPos(2);
+            break;
+        end
+    end
+
+    % Fallback: use the Y of the first Integrator on chain
+    if isempty(chainY)
+        for i = 1:numel(bestPath)
+            if strcmp(get_param(bestPath{i}, 'BlockType'), 'Integrator')
+                ph = get_param(bestPath{i}, 'PortHandles');
+                if ~isempty(ph.Outport)
+                    outPos = get_param(ph.Outport(1), 'Position');
+                    chainY = outPos(2);
+                    break;
+                end
+            end
+        end
+    end
+
+    % Last fallback: median Y of chain blocks
+    if isempty(chainY)
+        ys = zeros(1, numel(bestPath));
+        for i = 1:numel(bestPath)
+            pos = get_param(bestPath{i}, 'Position');
+            ys(i) = (pos(2) + pos(4)) / 2;
+        end
+        chainY = median(ys);
+    end
+
+    % Align chain blocks to chainY
+    chainSet = containers.Map();
+    for i = 1:numel(bestPath)
+        chainSet(bestPath{i}) = true;
+    end
+
+    for i = 1:numel(bestPath)
+        blk = bestPath{i};
+        blkType = get_param(blk, 'BlockType');
+        pos = get_param(blk, 'Position');
+        ph = get_param(blk, 'PortHandles');
+
+        % For Inport blocks (first on chain): align output to the DESTINATION
+        % port it feeds (so the line is straight horizontal into the next block).
+        if strcmp(blkType, 'Inport') && ~isempty(ph.Outport)
+            lineH = get_param(ph.Outport(1), 'Line');
+            if lineH ~= -1
+                dstPorts = get_param(lineH, 'DstPortHandle');
+                if ~isempty(dstPorts) && dstPorts(1) ~= -1
+                    dstPortPos = get_param(dstPorts(1), 'Position');
+                    srcPortPos = get_param(ph.Outport(1), 'Position');
+                    dy = dstPortPos(2) - srcPortPos(2);
+                    if abs(dy) > 3
+                        newPos = pos + [0 dy 0 dy];
+                        if ~wouldOverlapAny(newPos, blk, allBlocks, 5)
+                            set_param(blk, 'Position', newPos);
+                            nMoved = nMoved + 1;
+                        end
+                    end
+                end
+            end
+            continue;
+        end
+
+        % For other chain blocks: align outport Y to chainY
+        if ~isempty(ph.Outport)
+            portY = get_param(ph.Outport(1), 'Position');
+            portY = portY(2);
+        elseif ~isempty(ph.Inport)
+            portY = get_param(ph.Inport(1), 'Position');
+            portY = portY(2);
+        else
+            continue;
+        end
+
+        dy = chainY - portY;
+        if abs(dy) > 10  % only move if significant offset
+            newPos = pos + [0 dy 0 dy];
+            if ~wouldOverlapAny(newPos, blk, allBlocks, 5)
+                set_param(blk, 'Position', newPos);
+                nMoved = nMoved + 1;
+            end
+        end
+    end
+
+    % Move secondary inputs (Constants not on chain) above/below chain blocks
+    % they feed. "Above" = 40px above the chain block's top edge.
+    for i = 1:numel(allBlocks)
+        blk = allBlocks{i};
+        if chainSet.isKey(blk), continue; end  % skip chain blocks
+
+        blkType = get_param(blk, 'BlockType');
+        if ~ismember(blkType, srcTypes), continue; end
+
+        ph = get_param(blk, 'PortHandles');
+        if isempty(ph.Outport), continue; end
+        lineH = get_param(ph.Outport(1), 'Line');
+        if lineH == -1, continue; end
+        dstPorts = get_param(lineH, 'DstPortHandle');
+        if isempty(dstPorts) || dstPorts(1) == -1, continue; end
+
+        % Find if this source feeds a chain block
+        dstBlk = get_param(dstPorts(1), 'Parent');
+        if ~chainSet.isKey(dstBlk), continue; end
+
+        % Determine which side of the destination block this source should go:
+        % If it feeds a port BELOW the block center → place BELOW (avoids crossing
+        % the main chain line which enters from the left at/above center).
+        % If it feeds a port AT or ABOVE center → place ABOVE.
+        %
+        % X placement: align with the chain block that PRECEDES the destination
+        % (the block feeding port 1). This nestles the secondary input in the gap
+        % between chain blocks rather than stacking it directly on the destination.
+        dstPos = get_param(dstBlk, 'Position');
+        srcPos = get_param(blk, 'Position');
+        srcW = srcPos(3) - srcPos(1);
+        srcH = srcPos(4) - srcPos(2);
+
+        dstCenterY = (dstPos(2) + dstPos(4)) / 2;
+        dstPortPos = get_param(dstPorts(1), 'Position');
+        feedsBelow = dstPortPos(2) > dstCenterY;
+
+        % Find the predecessor chain block (feeds port 1 of dstBlk)
+        dstBlkPh = get_param(dstBlk, 'PortHandles');
+        predX = dstPos(1);  % fallback: align with destination
+        if numel(dstBlkPh.Inport) >= 1
+            predLine = get_param(dstBlkPh.Inport(1), 'Line');
+            if predLine ~= -1
+                predBlkH = get_param(predLine, 'SrcBlockHandle');
+                if predBlkH ~= -1
+                    predPos = get_param(predBlkH, 'Position');
+                    predX = predPos(1);  % align X with predecessor
+                end
+            end
+        end
+
+        newX = predX;
+        if feedsBelow
+            newY = dstPos(4) + 20;  % 20px gap below chain block
+        else
+            newY = dstPos(2) - 40 - srcH;  % 40px gap above chain block
+        end
+        newPos = [newX, newY, newX + srcW, newY + srcH];
+
+        if ~wouldOverlapAny(newPos, blk, allBlocks, 5)
+            set_param(blk, 'Position', newPos);
+            nMoved = nMoved + 1;
+        end
+    end
+
+    % Reroute lines after moves to clean up routing
+    if nMoved > 0
+        lines = find_system(blkPath, 'SearchDepth', 1, 'FindAll', 'on', 'Type', 'line');
+        conns = zeros(0, 2);
+        for j = 1:numel(lines)
+            srcPort = get_param(lines(j), 'SrcPortHandle');
+            dstPort = get_param(lines(j), 'DstPortHandle');
+            if srcPort ~= -1 && ~isempty(dstPort)
+                for k = 1:numel(dstPort)
+                    if dstPort(k) ~= -1
+                        conns(end+1, :) = [srcPort, dstPort(k)]; %#ok<AGROW>
+                    end
+                end
+            end
+        end
+        delete_line(lines);
+        for j = 1:size(conns, 1)
+            try
+                add_line(blkPath, conns(j,1), conns(j,2), 'autorouting', 'smart');
+            catch
+            end
+        end
+    end
+end
+
+%% ===================================================================
+%  PASS 0b: FIX NAME-PORT OVERLAP
+%  ===================================================================
+
+function nFixed = fixNamePortOverlap(blkPath)
+%FIXNAMEPORTOVERLAP Hide or flip block names that overlap with port lines.
+%   Rules:
+%     1. Sum/Product blocks: always hide name (signs/symbol visible on face)
+%     2. Other blocks: if name is below and a port Y extends below block bottom,
+%        or name is above and a port Y extends above block top → flip name side.
+%        If BOTH sides have ports extending beyond → hide name.
+
+    nFixed = 0;
+    hideTypes = {'Sum', 'Product'};
+    nameHeight = 12;  % approximate name text height in px
+
+    allBlocks = find_system(blkPath, 'SearchDepth', 1, 'Type', 'block');
+    allBlocks = allBlocks(~strcmp(allBlocks, blkPath));
+
+    for i = 1:numel(allBlocks)
+        blk = allBlocks{i};
+        blkType = get_param(blk, 'BlockType');
+        showName = get_param(blk, 'ShowName');
+        if strcmp(showName, 'off'), continue; end  % already hidden
+
+        % Rule 1: Sum/Product — always hide
+        if ismember(blkType, hideTypes)
+            set_param(blk, 'ShowName', 'off');
+            nFixed = nFixed + 1;
+            continue;
+        end
+
+        % Rule 2: Check if name area conflicts with port lines
+        pos = get_param(blk, 'Position');
+        namePlacement = get_param(blk, 'NamePlacement');
+        ph = get_param(blk, 'PortHandles');
+
+        % Check if any port extends below block bottom or above block top
+        hasPortBelow = false;
+        hasPortAbove = false;
+        allPorts = [ph.Inport, ph.Outport];
+        for p = 1:numel(allPorts)
+            pPos = get_param(allPorts(p), 'Position');
+            if pPos(2) > pos(4) + 3  % port Y below block bottom
+                hasPortBelow = true;
+            end
+            if pPos(2) < pos(2) - 3  % port Y above block top
+                hasPortAbove = true;
+            end
+        end
+
+        if strcmp(namePlacement, 'normal') && hasPortBelow
+            % Name below conflicts with port below
+            if ~hasPortAbove
+                set_param(blk, 'NamePlacement', 'alternate');  % flip to above
+                nFixed = nFixed + 1;
+            else
+                set_param(blk, 'ShowName', 'off');  % both sides have ports
+                nFixed = nFixed + 1;
+            end
+        elseif strcmp(namePlacement, 'alternate') && hasPortAbove
+            % Name above conflicts with port above
+            if ~hasPortBelow
+                set_param(blk, 'NamePlacement', 'normal');  % flip to below
+                nFixed = nFixed + 1;
+            else
+                set_param(blk, 'ShowName', 'off');  % both sides have ports
+                nFixed = nFixed + 1;
+            end
+        end
+    end
 end
 
 %% ===================================================================
@@ -744,13 +1358,16 @@ function nReordered = reorderSumForStraightThrough(blkPath)
         if numel(ph.Inport) ~= 3, continue; end
         if isempty(ph.Outport), continue; end
 
-        % Find the forward-chain input: the one whose source is most
-        % horizontally aligned (smallest Y offset from Sum's outport Y)
+        % Find the forward-chain input: the POSITIVE input whose source is most
+        % horizontally aligned (smallest Y offset from Sum's outport Y).
+        % Only positive inputs are candidates — negative inputs are auxiliary.
         outPortY = get_param(ph.Outport(1), 'Position');
         outPortY = outPortY(2);
 
         srcYOffsets = inf(1, 3);
         for ip = 1:3
+            % Only consider positive inputs as forward candidates
+            if signChars(ip) ~= '+', continue; end
             lineH = get_param(ph.Inport(ip), 'Line');
             if lineH == -1, continue; end
             srcPort = get_param(lineH, 'SrcPortHandle');
@@ -759,7 +1376,7 @@ function nReordered = reorderSumForStraightThrough(blkPath)
             srcYOffsets(ip) = abs(srcPos(2) - outPortY);
         end
 
-        % The forward input is the one with smallest Y offset to output
+        % The forward input is the positive one with smallest Y offset to output
         [~, fwdIdx] = min(srcYOffsets);
 
         % Is it already in the middle (port 2)?
@@ -812,6 +1429,32 @@ function nReordered = reorderSumForStraightThrough(blkPath)
 
         % Update signs
         set_param(blk, 'Inputs', char(newSigns));
+
+        % After reorder, align Sum block so its middle inport Y matches the
+        % forward source's outport Y. This eliminates the jog created by
+        % putting the forward signal on the middle port.
+        ph = get_param(blk, 'PortHandles');
+        midPortY = get_param(ph.Inport(2), 'Position');
+        midPortY = midPortY(2);
+        fwdLine = get_param(ph.Inport(2), 'Line');
+        if fwdLine ~= -1
+            fwdSrcPort = get_param(fwdLine, 'SrcPortHandle');
+            if fwdSrcPort ~= -1
+                fwdSrcY = get_param(fwdSrcPort, 'Position');
+                fwdSrcY = fwdSrcY(2);
+                yShift = midPortY - fwdSrcY;
+                if abs(yShift) > 3
+                    blkPos = get_param(blk, 'Position');
+                    newBlkPos = blkPos + [0, -yShift, 0, -yShift];
+                    allBlks = find_system(blkPath, 'SearchDepth', 1, 'Type', 'block');
+                    allBlks = allBlks(~strcmp(allBlks, blkPath));
+                    if ~wouldOverlapAny(newBlkPos, blk, allBlks, 5)
+                        set_param(blk, 'Position', newBlkPos);
+                    end
+                end
+            end
+        end
+
         nReordered = nReordered + 1;
     end
 end
@@ -852,7 +1495,15 @@ function [nRouted, nComb] = rerouteAllLines(blkPath)
 
             if nDst == 0
                 continue;
-            elseif nDst == 1
+            end
+
+            % Skip rerouting if existing line tree is already orthogonal.
+            % This prevents reroute from fighting with alignment passes.
+            if isLineTreeOrthogonal(lineH)
+                continue;
+            end
+
+            if nDst == 1
                 % Single destination — simple reroute for clean routing
                 dst = validDst(1);
                 try
@@ -990,6 +1641,31 @@ function [nRouted, nComb] = rerouteAllLines(blkPath)
                                         [jnctX,belowRailY; jnctX,dPos(2); dPos(1),dPos(2)]);
                                     continue;
                                 end
+
+                                % Fix 5: Catch-all — any remaining diagonal segment
+                                % If none of the above patterns matched, check if the
+                                % segment has a diagonal and fix it with simple orthogonal
+                                % routing: first point (pinned) -> vertical -> horizontal -> dest
+                                hasDiag = false;
+                                for si = 1:size(pts,1)-1
+                                    if pts(si+1,1)~=pts(si,1) && pts(si+1,2)~=pts(si,2)
+                                        hasDiag = true; break;
+                                    end
+                                end
+                                if hasDiag
+                                    startX = pts(1,1);
+                                    startY = pts(1,2);
+                                    if abs(dPos(2) - startY) <= 3
+                                        % Nearly horizontal — just go straight
+                                        set_param(treeLines(li), 'Points', ...
+                                            [startX, startY; dPos(1), dPos(2)]);
+                                    else
+                                        % Vertical then horizontal
+                                        set_param(treeLines(li), 'Points', ...
+                                            [startX, startY; startX, dPos(2); dPos(1), dPos(2)]);
+                                    end
+                                    continue;
+                                end
                             catch
                             end
                         end
@@ -1061,6 +1737,7 @@ function nAligned = finalAlignForStraightLines(blkPath)
             % Skip if destination block has multiple inports at different Y levels
             % (moving it would fix this line but potentially break another)
             dstPh = get_param(dstBlk, 'PortHandles');
+            dstIsMultiInport = false;
             if numel(dstPh.Inport) > 1
                 inportYs = zeros(1, numel(dstPh.Inport));
                 for ip = 1:numel(dstPh.Inport)
@@ -1068,17 +1745,228 @@ function nAligned = finalAlignForStraightLines(blkPath)
                     inportYs(ip) = ipPos(2);
                 end
                 % If inports span > 10px, multiple signals at different heights
-                if range(inportYs) > 10, continue; end
+                if range(inportYs) > 10
+                    dstIsMultiInport = true;
+                end
             end
 
-            % Nudge destination block by -yOffset (align its inport to source Y)
-            dstPos = get_param(dstBlk, 'Position');
-            newPos = dstPos + [0, -yOffset, 0, -yOffset];
+            if ~dstIsMultiInport
+                % Nudge destination block by -yOffset (align its inport to source Y)
+                dstPos = get_param(dstBlk, 'Position');
+                newPos = dstPos + [0, -yOffset, 0, -yOffset];
 
-            if ~wouldOverlapAny(newPos, dstBlk, allBlocks, overlapPad)
-                set_param(dstBlk, 'Position', newPos);
-                movedBlocks(dstBlk) = true;
-                nAligned = nAligned + 1;
+                if ~wouldOverlapAny(newPos, dstBlk, allBlocks, overlapPad)
+                    set_param(dstBlk, 'Position', newPos);
+                    movedBlocks(dstBlk) = true;
+                    nAligned = nAligned + 1;
+                end
+            else
+                % Destination can't move (multi-inport). Try moving SOURCE instead.
+                % Only move source if it has a single outport connection and
+                % hasn't been moved already.
+                srcBlk = allBlocks{bi};
+                if movedBlocks.isKey(srcBlk), continue; end
+
+                % Try moving source block to align its outport with dest inport.
+                % Safe if moving won't break other connections significantly.
+                srcBlk = allBlocks{bi};
+                if movedBlocks.isKey(srcBlk), continue; end
+
+                srcPos = get_param(srcBlk, 'Position');
+                newPos = srcPos + [0, yOffset, 0, yOffset];
+
+                if ~wouldOverlapAny(newPos, srcBlk, allBlocks, overlapPad)
+                    set_param(srcBlk, 'Position', newPos);
+                    movedBlocks(srcBlk) = true;
+                    nAligned = nAligned + 1;
+                end
+            end
+        end
+    end
+end
+
+%% ===================================================================
+%  HELPER: Check if a line tree is already fully orthogonal
+%  ===================================================================
+
+function tf = isLineTreeOrthogonal(lineH)
+%ISLINETREEORTHOGONAL Returns true if all segments in the line tree are orthogonal.
+    tf = true;
+    try
+        pts = get_param(lineH, 'Points');
+        for j = 1:size(pts,1)-1
+            if pts(j+1,1) ~= pts(j,1) && pts(j+1,2) ~= pts(j,2)
+                tf = false;
+                return;
+            end
+        end
+        children = get_param(lineH, 'LineChildren');
+        for ci = 1:numel(children)
+            if ~isLineTreeOrthogonal(children(ci))
+                tf = false;
+                return;
+            end
+        end
+    catch
+        tf = false;
+    end
+end
+
+%% ===================================================================
+%  PASS 8b: REORDER INPORTS TO REDUCE LINE CROSSINGS
+%  ===================================================================
+
+function nReordered = reorderInportsForCrossings(blkPath)
+%REORDERINPORTSFORCROSSINGS Reorder inports so forward lines enter top, feedback bottom.
+%   For each block with >=2 connected inports where some sources are to the
+%   left (forward) and some to the right (feedback), propose a reorder:
+%     - Forward inputs sorted by source X (ascending) on top ports
+%     - Feedback inputs sorted by source X (descending) on bottom ports
+%   Only applies if the proposed order strictly reduces crossings.
+
+    nReordered = 0;
+
+    allBlocks = find_system(blkPath, 'SearchDepth', 1, 'Type', 'block');
+    allBlocks = allBlocks(~strcmp(allBlocks, blkPath));
+
+    for bi = 1:numel(allBlocks)
+        blk = allBlocks{bi};
+        ph = get_param(blk, 'PortHandles');
+        nIn = numel(ph.Inport);
+        if nIn < 2, continue; end
+
+        % Classify each inport as forward or feedback based on source X
+        blkPos = get_param(blk, 'Position');
+        blkX = blkPos(1);
+
+        srcXs = nan(1, nIn);
+        isFeedback = false(1, nIn);
+        allConnected = true;
+        for p = 1:nIn
+            lineH = get_param(ph.Inport(p), 'Line');
+            if lineH == -1, allConnected = false; break; end
+            srcPort = get_param(lineH, 'SrcPortHandle');
+            if srcPort == -1, allConnected = false; break; end
+            srcPos = get_param(srcPort, 'Position');
+            srcXs(p) = srcPos(1);
+            isFeedback(p) = srcPos(1) > blkX;
+        end
+        if ~allConnected, continue; end
+        if ~any(isFeedback) || all(isFeedback), continue; end
+
+        % Count current crossings
+        currentCrossings = countCrossingsLocal(isFeedback, srcXs);
+        if currentCrossings == 0, continue; end
+
+        % Propose new order: forward first (srcX ascending), feedback last (srcX descending)
+        fwdIdx = find(~isFeedback);
+        fbkIdx = find(isFeedback);
+        [~, fwdSort] = sort(srcXs(fwdIdx), 'ascend');
+        [~, fbkSort] = sort(srcXs(fbkIdx), 'descend');
+        newOrder = [fwdIdx(fwdSort), fbkIdx(fbkSort)];
+
+        % Count proposed crossings
+        proposedCrossings = countCrossingsLocal(isFeedback(newOrder), srcXs(newOrder));
+        if proposedCrossings >= currentCrossings, continue; end
+
+        % --- Apply reorder ---
+
+        % 1. Record source port handles for each current inport
+        connSrcs = zeros(1, nIn);
+        for p = 1:nIn
+            lineH = get_param(ph.Inport(p), 'Line');
+            connSrcs(p) = get_param(lineH, 'SrcPortHandle');
+        end
+
+        % 2. Delete inbound lines
+        for p = 1:nIn
+            lineH = get_param(ph.Inport(p), 'Line');
+            if lineH ~= -1, delete_line(lineH); end
+        end
+
+        % 3. Reorder Inport blocks inside subsystem (if it's a subsystem)
+        blkType = get_param(blk, 'BlockType');
+        if strcmp(blkType, 'SubSystem')
+            inportBlocks = find_system(blk, 'SearchDepth', 1, 'BlockType', 'Inport');
+            if numel(inportBlocks) ~= nIn
+                % Can't reorder safely — reconnect in original order
+                ph = get_param(blk, 'PortHandles');
+                for p = 1:nIn
+                    try
+                        add_line(blkPath, connSrcs(p), ph.Inport(p), 'autorouting', 'smart');
+                    catch
+                    end
+                end
+                continue;
+            end
+
+            % Build map: port number -> Inport block path
+            portToBlock = cell(1, nIn);
+            for b = 1:numel(inportBlocks)
+                pNum = str2double(get_param(inportBlocks{b}, 'Port'));
+                if pNum >= 1 && pNum <= nIn
+                    portToBlock{pNum} = inportBlocks{b};
+                end
+            end
+            if any(cellfun(@isempty, portToBlock))
+                % Safety — reconnect original
+                ph = get_param(blk, 'PortHandles');
+                for p = 1:nIn
+                    try
+                        add_line(blkPath, connSrcs(p), ph.Inport(p), 'autorouting', 'smart');
+                    catch
+                    end
+                end
+                continue;
+            end
+
+            % Two-pass reassignment (offset by nIn to avoid duplicates)
+            for b = 1:numel(inportBlocks)
+                curPort = str2double(get_param(inportBlocks{b}, 'Port'));
+                set_param(inportBlocks{b}, 'Port', num2str(curPort + nIn));
+            end
+            for newPos = 1:nIn
+                oldPos = newOrder(newPos);
+                set_param(portToBlock{oldPos}, 'Port', num2str(newPos));
+            end
+
+            % Restore block position (port reassignment can resize)
+            set_param(blk, 'Position', blkPos);
+        end
+
+        % 4. Reconnect lines to new port positions
+        ph = get_param(blk, 'PortHandles');
+        for newPos = 1:nIn
+            oldPos = newOrder(newPos);
+            try
+                add_line(blkPath, connSrcs(oldPos), ph.Inport(newPos), 'autorouting', 'smart');
+            catch
+            end
+        end
+
+        nReordered = nReordered + 1;
+    end
+end
+
+function n = countCrossingsLocal(isFB, srcXs)
+%COUNTCROSSINGSLOCAL Count line crossings for a given port ordering.
+    n = 0;
+    nPorts = numel(isFB);
+    for a = 1:nPorts
+        for b = a+1:nPorts
+            if isFB(a) && ~isFB(b)
+                % Feedback above forward: guaranteed crossing
+                n = n + 1;
+            elseif ~isFB(a) && ~isFB(b)
+                % Two forward lines: cross if source order inverted
+                if srcXs(a) > srcXs(b)
+                    n = n + 1;
+                end
+            elseif isFB(a) && isFB(b)
+                % Two feedback lines: cross if closer feedback above farther
+                if srcXs(a) < srcXs(b)
+                    n = n + 1;
+                end
             end
         end
     end

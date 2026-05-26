@@ -18,15 +18,15 @@ You are NOT a recipe follower. You are an engineer who makes judgment calls abou
 
 **This skill uses per-phase files in the `phases/` directory.** Before starting ANY stage, you MUST `Read` the corresponding phase file. Context compaction loses phase-specific instructions — reading the file puts them back.
 
-| Stage | Relevant Phase Files |
-|-------|---------------------|
-| A (Intake) | `phases/phase_01_03.md` |
-| B (Plan) | `phases/phase_04_05.md` |
-| C (Build) | `phases/phase_06_07.md`, `phases/phase_simscape.md` |
-| D (Compose) | `phases/phase_08_09.md`, `phases/phase_11.md` |
-| E (Validate) | `phases/phase_10.md` |
-| F (Deliver) | `phases/phase_12.md` |
-| Mixed-builder | `phases/phase_mixed.md` (spans B-D) |
+| Stage | Relevant Phase Files | LLM role |
+|-------|---------------------|----------|
+| A (Intake) | `phases/stage_A_intake.md` | Active — you do this work |
+| B (Plan) | `phases/stage_B_plan.md` | Active — you write the plan |
+| C (Build) | `phases/stage_C_build.md`, `phases/stage_C_simscape.md`, `phases/stage_C_stateflow.md`, `phases/stage_C_simevents.md` | Reference — `executePlan` executes this |
+| D (Compose) | `phases/stage_D_controllers.md` (controllers), `phases/stage_D_hierarchy.md` (hierarchy) | Reference — `executePlan` executes this |
+| E (Validate) | `phases/stage_E_validate.md` | Active — you interpret results + diagnose |
+| F (Deliver) | `phases/stage_F_deliver.md` | Active — you package deliverables |
+| Mixed-builder | `phases/stage_BCD_mixed.md` (spans B-D) | Active for B, reference for C-D |
 
 ---
 
@@ -75,11 +75,57 @@ Run once in your **first MATLAB call** of the session.
 
 ---
 
+## YOUR ROLE: Spec Author, Not Model Builder
+
+**You write specs. `executePlan` builds models.** This is the fundamental contract.
+
+```
+┌─────────────────────────────────────────────────────┐
+│  YOUR JOB (Stages A-B):                            │
+│    1. Extract/derive equations                      │
+│    2. Identify components                           │
+│    3. Assign builders (decision tree)               │
+│    4. Write plan struct (spec + wiring)             │
+│                                                     │
+│  NOT YOUR JOB (Stage C):                           │
+│    - add_block, add_line                            │
+│    - MATLAB Function block code                     │
+│    - Manual wiring                                  │
+│    - set_param on block parameters                  │
+│                                                     │
+│  THE ONE CALL (runs C→D→E→F automatically):         │
+│    [mdl, result] = executePlan(plan, ...            │
+│        'Spec', spec, 'OutputDir', outputDir);       │
+│                                                     │
+│  IF IT FAILS:                                       │
+│    - Read the error message                         │
+│    - Fix plan.components(i).spec                    │
+│    - Call executePlan(plan, ...) again               │
+│    - NEVER hand-build as workaround                 │
+└─────────────────────────────────────────────────────┘
+```
+
+**Banned MATLAB commands during Stage C:**
+- `add_block` — executePlan calls the right builders
+- `add_line` — composeModel wires everything
+- `sfroot` / chart.Script — you don't write MATLAB Function code
+- `new_system` — executePlan creates models
+- `Simulink.BlockDiagram.copyContentsToSubSystem` — composeModel handles this
+
+**Allowed MATLAB commands during Stage C-F:**
+- `executePlan(plan, 'Spec', spec, 'OutputDir', dir)` — the single entry point
+- `findBlock(keyword)` — to inform decision_path (Stage B only)
+- Reading/inspecting the result struct
+
+**After executePlan succeeds**, the model is built, validated, and reported. There is no manual Stage D-E-F — executePlan runs them automatically when Spec and OutputDir are provided.
+
+---
+
 ## Stage A: INTAKE
 
 **Purpose:** Understand what we're building and extract all source material.
 
-**Read `phases/phase_01_03.md` before starting.**
+**Read `phases/stage_A_intake.md` before starting.**
 
 ### Source Detection (auto-decide)
 
@@ -105,7 +151,7 @@ A **spec** struct containing:
 
 **Purpose:** Decide how to decompose the system and which builder handles each part.
 
-**Read `phases/phase_04_05.md` before starting.**
+**Read `phases/stage_B_plan.md` before starting.**
 
 ### B1: Component Identification
 
@@ -119,6 +165,16 @@ Identify the natural components of the system. Sources of truth for decompositio
 
 ```text
 Component / equation identified
+    |
+    v
+Is this pure combinational logic (no states, no dynamics, no memory)?
+    (switching tables, coordinate transforms, algebraic maps with if/else,
+     signal routing, gain scheduling — outputs depend ONLY on current inputs)
+    |-- yes --> Does a standard blockset block exist for this? (findBlock)
+    |              |-- yes --> blocksetBuilder (e.g., Lookup Table, Multiport Switch)
+    |              |-- no  --> plan.programmatic as MATLABFunction
+    |
+    no
     |
     v
 Is the source empirical data (tables, curves, measured maps)?
@@ -167,6 +223,51 @@ the LLM recognizes as a standard dynamic element (transport delay, transfer func
 PID, saturation, state-space, etc.) should go to `blocksetBuilder`, not odeBuilder.
 odeBuilder is the fallback for truly novel equations.
 
+### B2b: Decision Path (MANDATORY per component)
+
+Every component in the plan MUST include a `decision_path` struct that records which tree branches were evaluated. This is not free-text justification — it is structured proof of tree traversal:
+
+```matlab
+% For plan.components entries (require a builder):
+plan.components(i).decision_path = struct( ...
+    'is_combinational', false, ...          % Branch 0: pure combinational logic?
+    'combinational_reason', '', ...         % why it's combinational (or why not)
+    'is_empirical_data', false, ...         % Branch 1: tables/curves/maps?
+    'empirical_evidence', '', ...           % what data was found (or why not)
+    'is_standard_block', true, ...          % Branch 2: library block exists?
+    'standard_block_name', '6DoF (Euler Angles)', ... % findBlock result (empty if none)
+    'findBlock_searched', true, ...         % did you actually call findBlock?
+    'use_standard_block', true, ...         % did you select it?
+    'reject_standard_reason', '', ...       % if rejected: WHY (must cite specific requirement)
+    'is_physical_network', false, ...       % Branch 3: bidirectional energy?
+    'is_discrete_event', false, ...         % Branch 4: entities/queues?
+    'is_pure_logic', false, ...             % Branch 5: FSM/protocol?
+    'has_mode_switching', false, ...        % Branch 6: different ODEs per mode?
+    'has_tightly_coupled_conditionals', false, ... % Branch 7: coupled nonlinear + if/else?
+    'conditional_description', '', ...      % what are the coupled conditionals?
+    'builder_selected', 'blocksetBuilder', ...
+    'tree_terminal_node', 'Branch 2: standard block exists');
+
+% For plan.programmatic entries (Branch 0 = true → no builder needed):
+plan.programmatic(j).name = 'SixStepInverter';
+plan.programmatic(j).type = 'MATLABFunction';  % 'MATLABFunction', 'Subsystem', 'Block'
+plan.programmatic(j).code = 'function [vas,vbs,vcs] = fcn(thetaE,Vdc) ...';
+plan.programmatic(j).inputs = {'thetaE', 'Vdc'};
+plan.programmatic(j).outputs = {'vas', 'vbs', 'vcs'};
+plan.programmatic(j).wiring.inputs(1) = struct('signal','thetaE','source','block');
+plan.programmatic(j).wiring.outputs(1) = struct('port',1,'target','replace_constant:ABCtoDQ/vas');
+plan.programmatic(j).decision_path = struct('is_combinational', true, ...
+    'combinational_reason', 'switching table: 6 sectors, no state memory, outputs = f(thetaE,Vdc)', ...
+    'tree_terminal_node', 'Branch 0: pure combinational logic');
+```
+
+**Validation rules enforced by `validatePlan`:**
+1. Every component MUST have `decision_path` — missing = plan blocked
+2. If `is_combinational == true`: component MUST be in `plan.programmatic`, not `plan.components`
+3. If `is_standard_block == true` but `use_standard_block == false`: `reject_standard_reason` MUST be non-empty and cite a specific paper requirement
+4. If `findBlock_searched == false` and `is_standard_block == false`: plan blocked — you must actually search before claiming no block exists
+5. MATLAB Function route: requires `is_standard_block == false` AND `is_physical_network == false` AND `has_tightly_coupled_conditionals == true` with non-empty `conditional_description`
+
 ### B3: Complexity Assessment
 
 | Situation | What happens |
@@ -175,6 +276,26 @@ odeBuilder is the fallback for truly novel equations.
 | Multiple components, same builder | Build each, then `createHierarchy` to organize. |
 | Multiple components, different builders | Mixed-builder path. Bottom-up composition in Stage D. |
 | Physical network (all Simscape) | Simscape path. Topology IS the model — no separate compose stage. |
+
+### B3: Interface Definitions (optional but tiered)
+
+Define bus types when components exchange grouped signals:
+
+```matlab
+plan.interfaces(1).name = 'AircraftState';
+plan.interfaces(1).elements = struct('name',{'pos','vel','att','rates','on_ground'}, ...
+    'type',{'double','double','double','double','logical'}, ...
+    'dimensions',{[1,3],[1,3],[1,3],[1,3],1}, ...
+    'unit',{'m','m/s','rad','rad/s',''});
+plan.interfaces(1).used_by = {'Boeing737.out:state', 'F14.out:state', 'ATC.in:aircraft_1'};
+```
+
+**Tiered requirements:**
+- **Available** (any model): `plan.interfaces` is optional. Any component can define buses.
+- **Recommended** (4+ components or 6+ output signals on one port): Propose interface groupings.
+- **Mandatory** (component reuse — same type instantiated 2+ times): `validatePlan` blocks plans without shared interfaces.
+
+When interfaces are defined, `architectureBuilder` produces typed ports and `composeModel` auto-creates Bus Creator/Selector blocks.
 
 ### B4: Interactive Checkpoint (complex models only)
 
@@ -193,7 +314,7 @@ For simple models (single component or homogeneous builder), skip this checkpoin
 Only equations assigned to **odeBuilder** need normalization (first-order form, state naming, algebraic sorting, `normalizeUnsupported`). Other builders receive their native input format:
 - `blocksetBuilder` → parameter mapping
 - `lookupTableBuilder` → data extraction
-- `simscapeBuilder` → topology/netlist (see `phase_simscape.md` S1-S2)
+- `simscapeBuilder` → topology/netlist (see `stage_C_simscape.md` S1-S2)
 
 ---
 
@@ -201,7 +322,37 @@ Only equations assigned to **odeBuilder** need normalization (first-order form, 
 
 **Purpose:** Execute builders. Each component becomes a working model.
 
-**Read `phases/phase_06_07.md` (for odeBuilder) or `phases/phase_simscape.md` (for simscapeBuilder) before starting.**
+**Read the relevant phase file before starting:** `phases/stage_C_build.md` (odeBuilder), `phases/stage_C_simscape.md` (simscapeBuilder), `phases/stage_C_stateflow.md` (stateflowBuilder), or `phases/stage_C_simevents.md` (simeventsBuilder).
+
+### MANDATORY: Builder Selection Gate (per component)
+
+Before choosing a builder for ANY component, answer these questions **in order**. Stop at the first "yes":
+
+| # | Question | If YES |
+|---|----------|--------|
+| 1 | Does the reference doc / plan explicitly name a blockset block? | → `blocksetBuilder` (or `wrapBlocksetBlock` if vector ports) |
+| 2 | Does `findBlock(keyword)` return a matching standard block? | → `blocksetBuilder` |
+| 3 | Is it a lookup table / empirical data? | → `lookupTableBuilder` |
+| 4 | Is it a physical network (circuit, mechanism)? | → `simscapeBuilder` |
+| 5 | Is it pure discrete logic / FSM? | → `stateflowBuilder` |
+| 6 | Is it a queue / entity flow? | → `simeventsBuilder` |
+| 7 | None of the above? | → `odeBuilder` (the fallback) |
+
+**odeBuilder is the LAST resort, not the default.** Do not use it just because you "know the equations." If a standard block exists, use it — the block is validated, handles edge cases, and integrates cleanly.
+
+**Run this gate for EVERY component independently.** Do not batch-decide builders for all components at once and rush to build.
+
+### MANDATORY: Execute via executePlan
+
+Stages C through F are ONE call:
+```matlab
+[topMdl, result] = executePlan(plan, 'Spec', spec, 'OutputDir', outputDir);
+```
+
+`executePlan` runs the full pipeline: `validatePlan` → build components → compose/hierarchy → `auditModel` → signal logging → validation (sim + evaluateTests) → report (autoPlotValidation + fillReport). If any gate fails, it errors with a diagnostic — fix the plan and re-call.
+
+**There is no manual build path.** Do NOT use `add_block`/`add_line` to hand-construct components. Do NOT use MATLAB Function blocks as component implementations. If `executePlan` fails, fix the plan or fix the spec — never bypass it.
+
 
 ### Builder APIs
 
@@ -246,7 +397,19 @@ simOut = sim(mdl);  % must not error
 
 **Purpose:** Wire components into a complete system. Skip for single-component models.
 
-**Read `phases/phase_11.md` (hierarchy) and `phases/phase_08_09.md` (programmatic blocks) before starting.**
+**Read `phases/stage_D_hierarchy.md` (hierarchy) and `phases/stage_D_controllers.md` (programmatic blocks) before starting.**
+
+### HARD RULE: Bus at Subsystem Boundary
+
+**Any subsystem with >3 Inports OR >3 Outports MUST use typed buses at the boundary.**
+
+This is non-negotiable. Do NOT work around it with Mux/Demux wrappers or scalar point-to-point wiring. Use:
+- `wrapBlocksetBlock` for blockset blocks with vector ports
+- `internalizeBusOutput` to bundle many outports into one bus output
+- `internalizeBusInput` to receive a bus and distribute internally via Bus Selector
+- `architectureBuilder` + `composeModel('BusInfo', busInfo)` for the routing layer
+
+See `bus.md` for full details.
 
 ### Composition Strategy
 
@@ -270,7 +433,7 @@ simOut = sim(mdl);  % must not error
 
 ### Mixed-Builder Composition (bottom-up)
 
-For heterogeneous models (read `phases/phase_mixed.md` for full details), use `composeModel`:
+For heterogeneous models (read `phases/stage_BCD_mixed.md` for full details), use `composeModel`:
 
 ```matlab
 % Each builder returns meta.interface (standardized port contract)
@@ -288,7 +451,8 @@ wiring(2) = struct('from_component','DriveMap', 'from_port','torque_cmd', ...
     'to_component','Body', 'to_port','T_drive', 'type','signal');
 
 % Compose — handles signal routing, domain converters, solver config
-[topMdl, composeMeta] = composeModel(interfaces, wiring, 'full_system');
+% Pass busInfo from architectureBuilder for typed bus wiring
+[topMdl, composeMeta] = composeModel(interfaces, wiring, 'full_system', 'BusInfo', busInfo);
 ```
 
 ### Port Contracts (buildInterface)
@@ -298,7 +462,7 @@ Every builder returns `meta.interface` — a standardized struct from `buildInte
 iface.name        % component name
 iface.builder     % which builder made it
 iface.model       % source model name
-iface.inputs      % struct array: .name, .type ('signal'|'conserving'), .unit, .port_index, .internal_name
+iface.inputs      % struct array: .name, .type ('signal'|'conserving'), .unit, .port_index, .internal_name, .description
 iface.outputs     % struct array: same fields
 iface.conserving  % struct array: .name, .domain, .port_id, .direction
 ```
@@ -312,13 +476,52 @@ The LLM defines port names based on physics (states, forces, velocities). `compo
 
 `materializePorts` uses `internal_name` to find the correct block to wire to/from. If omitted, it uses the interface `.name` directly (works when LLM-chosen name matches builder's name).
 
+**`description` field (optional, for diagnostics and LLM guidance):** Short phrase describing the signal's physical meaning. Not used in automated wiring logic — but printed in failure diagnostics and available to the LLM when authoring specs. Examples:
+- `'body-frame velocity vector [u,v,w] (m/s)'`
+- `'elevator deflection angle (rad, positive trailing-edge up)'`
+- `'net aerodynamic pitching moment about CG'`
+
+For `blocksetBuilder`, set via `spec.inputDescriptions` / `spec.outputDescriptions` (cell arrays parallel to `inputNames`/`outputNames`).
+
+### Bus Internalization (typed bus at subsystem boundary)
+
+When architecture uses typed buses, `composeModel` with `'BusInfo'` invokes:
+- **`internalizeBusOutput`** — moves Bus Creator INSIDE the producing subsystem → one typed bus Outport
+- **`internalizeBusInput`** — adds Bus Selector INSIDE the consuming subsystem → one typed bus Inport
+
+This makes buses the **subsystem interface**, not external wiring glue:
+
+```
+Inside producing subsystem:
+  ...signals... ─┬→ [Bus Creator] → [Outport: AircraftState]
+                 └→
+
+Inside consuming subsystem:
+  [Inport: ForcesAndMoments] → [Bus Selector] ─┬→ Fx → consumer1
+                                                └→ Fy → consumer2
+```
+
+### Wrapping Vector-Port Blocks for Bus Composition
+
+Blockset blocks with vector ports (Forces[3], Moments[3]) cannot directly connect to scalar bus elements. Use `wrapBlocksetBlock` to create a bus-compatible wrapper:
+
+```matlab
+[mdlName, busInDef, busOutDef] = wrapBlocksetBlock(libraryPath, ...
+    'Name', compName, 'Parameters', params, ...
+    'InputBuses', inBusSpec, 'OutputBuses', outBusSpec);
+```
+
+The wrapper model has typed bus Inports/Outports. When copied into composition, `internalizeBusInput`/`internalizeBusOutput` restructure the subsystem boundary for clean bus routing.
+
+See `builders.md` → "Wrapping Vector-Port Blockset Blocks" for full API and examples.
+
 ---
 
 ## Stage E: VALIDATE
 
 **Purpose:** Run the model. Check physics. Score results.
 
-**Read `phases/phase_10.md` before starting.**
+**Read `phases/stage_E_validate.md` before starting.**
 
 ### Requirements
 - Minimum 3 tests (at least 1 open-loop / no controller)
@@ -328,12 +531,15 @@ The LLM defines port names based on physics (states, forces, velocities). `compo
 ### Mandatory Calls
 ```matlab
 results = evaluateTests(tests, 'Setpoints', setpoints);
+% If any CLOSE/FAIL:
+diagnosis = diagnoseFailure(topMdl, extraction, simOut, results);
+% diagnosis.fix_target tells you WHERE to fix: 'extraction' vs 'plan'
 autoPlotValidation(mdl, simOut, spec, figDir);
 plotWithReference(simData, refData, opts);     % if reference data exists
 writeValidationScript(outputDir, mdl, tests, spec);
 ```
 
-### Optional (only if CLOSE/FAIL)
+### Optional (only if CLOSE/FAIL and diagnosis is 'unclassified')
 ```matlab
 verifyLinearization(A, paperEigs);             % eigenvalue check
 sensitivityAnalysis(mdl, params, metric);      % parameter sensitivity
@@ -345,7 +551,7 @@ sensitivityAnalysis(mdl, params, metric);      % parameter sensitivity
 
 **Purpose:** Package everything into a professional deliverable.
 
-**Read `phases/phase_12.md` before starting.**
+**Read `phases/stage_F_deliver.md` before starting.**
 
 ### Deliverable Structure
 ```
@@ -421,6 +627,7 @@ These tools serve TWO purposes:
 |-------|------|---------|
 | B | `findBlock(keyword)` | Discover if standard block exists (Level 2/3 recognition) |
 | B | `getBlockInfo(libraryPath)` | Verify discovered block matches paper's description |
+| B-C | `[archMdl, busInfo] = architectureBuilder(plan, name)` | Create typed architecture + bus definitions (if plan.interfaces exists) |
 | C | `[c, m, cellEq] = odeBuilder(eqStr, mdl, ...)` | Build flat model |
 | C | `addSignalLogging(mdl, spec, 'flat')` | Log signals (flat stage) |
 | C | `validateSubsystems(mdl, spec)` | Per-subsystem physics check (if incremental) |
@@ -522,17 +729,27 @@ xToSimV2/
 │   ├── normalizeUnsupported.m
 │   └── writeInitFcn.m
 ├── compose/            # Hierarchy, wiring, layout
+│   ├── executePlan.m           # Automated orchestrator: plan → build → compose → validate → report
 │   ├── composeModel.m          # Top-level mixed-builder composer
 │   ├── createHierarchy.m
 │   ├── cleanupHierarchy.m
 │   ├── deduplicateInports.m
 │   ├── internalizeSubsystemFeedback.m
+│   ├── promoteInputConstants.m # Move input Constants from subsystems to top level
+│   ├── insertAlgebraicConstraints.m # Resolve algebraic loops between subsystems
 │   ├── layoutSignalFlow.m
 │   ├── addProgrammaticBlocks.m
+│   ├── annotateSubsystems.m    # Equation annotations on subsystem masks
+│   ├── generateArchitecture.m  # System Composer pre-build visualization
+│   ├── verifyArchitecture.m    # Conformance check: model matches architecture
+│   ├── createXToSimProfile.m   # System Composer stereotype profile
+│   ├── bundleIntoBuses.m       # Post-wiring: bundle 3+ signals into typed buses
+│   ├── beautifyFlat.m          # 9-pass layout for flat (pre-hierarchy) models
 │   ├── verifyConnections.m
 │   └── verifyOutportCompleteness.m
 ├── validate/           # Testing, verification
 │   ├── evaluateTests.m
+│   ├── diagnoseFailure.m
 │   ├── validateSubsystems.m
 │   ├── plotWithReference.m
 │   ├── verifyLinearization.m
@@ -545,7 +762,6 @@ xToSimV2/
 │   ├── validateReport.m
 │   ├── writeValidationScript.m
 │   ├── generateReport.m
-│   ├── buildRptStruct.m
 │   ├── compileLaTeX.m
 │   ├── autoPlotValidation.m
 │   ├── saveModelScreenshots.m
@@ -559,15 +775,17 @@ xToSimV2/
 │   ├── buildInterface.m    # Standardized port contract format
 │   └── addSignalLogging.m
 ├── phases/             # Per-stage reference material
-│   ├── phase_01_03.md      # Stage A details
-│   ├── phase_04_05.md      # Stage B details
-│   ├── phase_06_07.md      # Stage C details (odeBuilder)
-│   ├── phase_08_09.md      # Stage D details (controllers)
-│   ├── phase_10.md         # Stage E details
-│   ├── phase_11.md         # Stage D details (hierarchy)
-│   ├── phase_12.md         # Stage F details
-│   ├── phase_simscape.md   # Stage C details (simscapeBuilder)
-│   └── phase_mixed.md      # Stages B-D details (mixed-builder)
+│   ├── stage_A_intake.md       # Stage A details
+│   ├── stage_B_plan.md         # Stage B details
+│   ├── stage_C_build.md        # Stage C details (odeBuilder)
+│   ├── stage_C_simscape.md     # Stage C details (simscapeBuilder)
+│   ├── stage_C_stateflow.md    # Stage C details (stateflowBuilder)
+│   ├── stage_C_simevents.md    # Stage C details (simeventsBuilder)
+│   ├── stage_D_controllers.md  # Stage D details (controllers)
+│   ├── stage_D_hierarchy.md    # Stage D details (hierarchy)
+│   ├── stage_E_validate.md     # Stage E details
+│   ├── stage_F_deliver.md      # Stage F details
+│   └── stage_BCD_mixed.md      # Mixed-builder (spans B-D)
 └── tests/
     └── test_odeBuilder.m
 ```

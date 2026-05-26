@@ -133,10 +133,12 @@ for i = 1:N
     end
 end
 
-% Assign parameter values to local scope for eval
+% Build parameter name/value list for safe substitution into expressions
+% (avoids eval-into-workspace which can clobber builtins like pi, eps, inf)
 paramNames = fieldnames(params);
+paramValues = zeros(length(paramNames), 1);
 for i = 1:length(paramNames)
-    eval(sprintf('%s = %g;', paramNames{i}, params.(paramNames{i}))); %#ok<EVLC>
+    paramValues(i) = params.(paramNames{i});
 end
 
 % Compute each derived output
@@ -172,11 +174,23 @@ for dIdx = 1:length(outputs)
             end
         end
 
+        % Substitute parameter values into expression (safe: no workspace clobber)
+        paramExpr = evalExpr;
+        % Sort by name length descending to avoid partial replacements
+        % (e.g., 'Lq' must be replaced before 'L')
+        [~, sortIdx] = sort(cellfun(@length, paramNames), 'descend');
+        for pi2 = 1:length(paramNames)
+            pIdx = sortIdx(pi2);
+            % Use word-boundary replacement: only replace whole identifiers
+            paramExpr = regexprep(paramExpr, ['(?<![A-Za-z_])' paramNames{pIdx} '(?![A-Za-z_0-9])'], ...
+                num2str(paramValues(pIdx), '%.15g'));
+        end
+
         % Evaluate vectorized: replace state refs with array indexing
         if isempty(stateVarsUsed)
-            % Constant expression
+            % Constant expression (params already substituted)
             try
-                constVal = eval(expr);
+                constVal = eval(paramExpr);
                 data(mask) = constVal;
             catch
                 data(mask) = 0;
@@ -186,7 +200,7 @@ for dIdx = 1:length(outputs)
             sampleIdx = find(mask);
             for si = 1:length(sampleIdx)
                 idx = sampleIdx(si);
-                sampleExpr = evalExpr;
+                sampleExpr = paramExpr;
                 for tk = 1:length(tokens)
                     mName = tokens{tk}{1};
                     vName = tokens{tk}{2};

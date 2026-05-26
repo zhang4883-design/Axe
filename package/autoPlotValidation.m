@@ -299,6 +299,7 @@ function ts = findSignal(logsout, name)
             % Handle Dataset with multiple matches — take last element
             if isa(elem, 'Simulink.SimulationData.Dataset')
                 n = elem.numElements;
+                if n == 0, continue; end
                 elem = elem.get(n);
             end
             ts = elem.Values;

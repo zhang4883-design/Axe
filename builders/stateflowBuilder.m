@@ -140,6 +140,12 @@ assert(isfield(spec, 'transitions') && ~isempty(spec.transitions), ...
 assert(isfield(spec, 'initial') && ~isempty(spec.initial), ...
     'stateflowBuilder:missingField', 'spec.initial is required');
 
+% Normalize spec.states: accept cell array of strings or struct array
+spec.states = normalizeStates(spec);
+
+% Normalize spec.transitions: accept cell array of strings or struct array
+spec.transitions = normalizeTransitions(spec);
+
 % Defaults
 if ~isfield(spec, 'inputs'), spec.inputs = {}; end
 if ~isfield(spec, 'outputs'), spec.outputs = {}; end
@@ -315,6 +321,19 @@ for i = 1:numel(spec.transitions)
             warnings{end+1} = sprintf('Default transition: dest "%s" not found', tr.to); %#ok<AGROW>
             continue;
         end
+
+        % Warn if guard/event specified on default transition — Stateflow
+        % always enters the initial state unconditionally; guards are ignored.
+        hasGuard = isfield(tr, 'guard') && ~isempty(tr.guard);
+        hasEvent = isfield(tr, 'event') && ~isempty(tr.event);
+        if hasGuard || hasEvent
+            guardStr = '';
+            if hasGuard, guardStr = tr.guard; end
+            if hasEvent, guardStr = [guardStr ' event:' tr.event]; end
+            warnings{end+1} = sprintf('Default transition to "%s" has guard/event [%s] — Stateflow ignores conditions on default transitions; removing label', tr.to, strtrim(guardStr)); %#ok<AGROW>
+            labelStr = '';  % Do not attach misleading label
+        end
+
         tObj = Stateflow.Transition(ch);
         tObj.Destination = stateHandles(tr.to);
         tObj.DestinationOClock = 9;
@@ -357,22 +376,39 @@ end
 
 %% Add Inport/Outport blocks and wire to chart
 % This makes the model usable with external input and composable via composeModel.
-yIn = 50;
-for i = 1:numel(inputNames)
+
+% Size chart block proportional to port count
+nIn = numel(inputNames);
+nOut = numel(outputNames);
+nPortsMax = max(nIn, nOut);
+chartHeight = max(80, nPortsMax * 40 + 20);
+chartWidth = max(150, 200);
+chartX = 150;
+chartY = 30;
+chartBlkPath = [modelName '/' chartName];
+set_param(chartBlkPath, 'Position', [chartX, chartY, chartX+chartWidth, chartY+chartHeight]);
+
+% Position Inports to the left of the chart, evenly spaced vertically
+portSpacing = chartHeight / max(nIn, 1);
+yIn = chartY + portSpacing/2 - 10;
+for i = 1:nIn
     inpName = inputNames(i).name;
     add_block('simulink/Sources/In1', [modelName '/' inpName], ...
-        'Position', [30, yIn, 60, yIn+20]);
+        'Position', [30, round(yIn), 60, round(yIn)+14]);
     add_line(modelName, [inpName '/1'], [chartName '/' num2str(i)], 'autorouting', 'smart');
-    yIn = yIn + 50;
+    yIn = yIn + portSpacing;
 end
 
-yOut = 50;
-for i = 1:numel(outputNames)
+% Position Outports to the right of the chart, evenly spaced vertically
+outX = chartX + chartWidth + 80;
+portSpacing = chartHeight / max(nOut, 1);
+yOut = chartY + portSpacing/2 - 10;
+for i = 1:nOut
     outName = outputNames(i).name;
     add_block('simulink/Sinks/Out1', [modelName '/' outName], ...
-        'Position', [400, yOut, 430, yOut+20]);
+        'Position', [outX, round(yOut), outX+30, round(yOut)+14]);
     add_line(modelName, [chartName '/' num2str(i)], [outName '/1'], 'autorouting', 'smart');
-    yOut = yOut + 50;
+    yOut = yOut + portSpacing;
 end
 
 %% Configure model
@@ -635,15 +671,34 @@ end
 
 function iface = buildStateflowInterface(modelName, chartName, inputSpecs, outputSpecs)
 %BUILDSTATEFLOWINTERFACE Generate buildInterface-compatible struct.
+%   Queries actual Stateflow chart data port numbers to ensure interface
+%   metadata matches the real port indices (which can shift if data items
+%   are added/removed after initial creation).
+
+    % Query actual port numbers from Stateflow chart data
+    chartPath = [modelName '/' chartName];
+    rt = sfroot;
+    ch = rt.find('-isa', 'Stateflow.Chart', '-and', 'Path', chartPath);
+
     inputPorts = struct('name',{}, 'type',{}, 'unit',{}, 'port_index',{}, ...
         'domain',{}, 'port_id',{});
     for i = 1:numel(inputSpecs)
         inputPorts(i).name = inputSpecs(i).name;
         inputPorts(i).type = 'signal';
         inputPorts(i).unit = '';
-        inputPorts(i).port_index = i;
         inputPorts(i).domain = '';
         inputPorts(i).port_id = '';
+        % Look up actual port number from Stateflow.Data
+        if ~isempty(ch)
+            sfData = ch.find('-isa', 'Stateflow.Data', 'Name', inputSpecs(i).name, 'Scope', 'Input');
+            if ~isempty(sfData)
+                inputPorts(i).port_index = sfData.Port;
+            else
+                inputPorts(i).port_index = i;  % fallback to sequential
+            end
+        else
+            inputPorts(i).port_index = i;
+        end
     end
 
     outputPorts = struct('name',{}, 'type',{}, 'unit',{}, 'port_index',{}, ...
@@ -652,9 +707,19 @@ function iface = buildStateflowInterface(modelName, chartName, inputSpecs, outpu
         outputPorts(i).name = outputSpecs(i).name;
         outputPorts(i).type = 'signal';
         outputPorts(i).unit = '';
-        outputPorts(i).port_index = i;
         outputPorts(i).domain = '';
         outputPorts(i).port_id = '';
+        % Look up actual port number from Stateflow.Data
+        if ~isempty(ch)
+            sfData = ch.find('-isa', 'Stateflow.Data', 'Name', outputSpecs(i).name, 'Scope', 'Output');
+            if ~isempty(sfData)
+                outputPorts(i).port_index = sfData.Port;
+            else
+                outputPorts(i).port_index = i;
+            end
+        else
+            outputPorts(i).port_index = i;
+        end
     end
 
     ports = struct();
@@ -663,4 +728,140 @@ function iface = buildStateflowInterface(modelName, chartName, inputSpecs, outpu
     ports.conserving = struct('name',{}, 'domain',{}, 'port_id',{}, 'direction',{});
 
     iface = buildInterface(chartName, 'stateflowBuilder', modelName, ports);
+end
+
+function states = normalizeStates(spec)
+%NORMALIZESTATES Convert states from cell-of-strings to struct array.
+%   Accepts:
+%     - struct array with .name, .entry, .during, .exit, .parent (pass through)
+%     - cell array of state name strings (convert to struct)
+%   Also handles outputs_per_state: converts per-state output assignments to entry actions.
+    raw = spec.states;
+
+    if isstruct(raw)
+        % Already struct array — ensure all fields exist
+        states = raw;
+        for i = 1:numel(states)
+            if ~isfield(states, 'entry') || isempty(states(i).entry), states(i).entry = ''; end
+            if ~isfield(states, 'during') || isempty(states(i).during), states(i).during = ''; end
+            if ~isfield(states, 'exit') || isempty(states(i).exit), states(i).exit = ''; end
+            if ~isfield(states, 'parent') || isempty(states(i).parent), states(i).parent = ''; end
+        end
+        return;
+    end
+
+    if ~iscell(raw)
+        error('stateflowBuilder:badStates', 'spec.states must be struct array or cell array of strings');
+    end
+
+    % Cell array of strings — convert to struct
+    states = struct('name',{}, 'entry',{}, 'during',{}, 'exit',{}, 'parent',{});
+    hasOPS = isfield(spec, 'outputs_per_state') && isstruct(spec.outputs_per_state);
+
+    for i = 1:numel(raw)
+        states(i).name = raw{i};
+        states(i).during = '';
+        states(i).exit = '';
+        states(i).parent = '';
+
+        % Build entry action from outputs_per_state if available
+        if hasOPS && isfield(spec.outputs_per_state, raw{i})
+            stOut = spec.outputs_per_state.(raw{i});
+            flds = fieldnames(stOut);
+            actions = {};
+            for f = 1:numel(flds)
+                val = stOut.(flds{f});
+                if isnumeric(val)
+                    actions{end+1} = sprintf('%s=%g;', flds{f}, val); %#ok<AGROW>
+                else
+                    actions{end+1} = sprintf('%s=%s;', flds{f}, char(val)); %#ok<AGROW>
+                end
+            end
+            states(i).entry = strjoin(actions, ' ');
+        else
+            states(i).entry = '';
+        end
+    end
+end
+
+function transitions = normalizeTransitions(spec)
+%NORMALIZETRANSITIONS Convert transitions from cell-of-strings to struct array.
+%   Accepts:
+%     - struct array with .from, .to, .guard, .action, .event, .order (pass through)
+%     - cell array of strings like 'StateA -> StateB: condition' (parse)
+%   Always adds a default transition to spec.initial if none exists.
+    raw = spec.transitions;
+
+    if isstruct(raw)
+        % Already struct — normalize field names and ensure default transition
+        % Map 'condition' -> 'guard' if present
+        if isfield(raw, 'condition') && ~isfield(raw, 'guard')
+            for i = 1:numel(raw)
+                raw(i).guard = raw(i).condition;
+            end
+            raw = rmfield(raw, 'condition');
+        end
+        % Ensure all standard fields exist
+        stdFields = {'from','to','guard','action','event','order'};
+        for f = 1:numel(stdFields)
+            if ~isfield(raw, stdFields{f})
+                for i = 1:numel(raw)
+                    raw(i).(stdFields{f}) = '';
+                end
+            end
+        end
+        % Set order if empty
+        for i = 1:numel(raw)
+            if isempty(raw(i).order), raw(i).order = i; end
+        end
+        transitions = raw;
+        hasDefault = false;
+        for i = 1:numel(transitions)
+            if isempty(transitions(i).from) || strcmp(transitions(i).from, '')
+                hasDefault = true;
+                break;
+            end
+        end
+        if ~hasDefault
+            dt = struct('from','', 'to',spec.initial, 'guard','', 'action','', 'event','', 'order',0);
+            transitions = [dt; transitions(:)];  % column concat
+        end
+        return;
+    end
+
+    if ~iscell(raw)
+        error('stateflowBuilder:badTransitions', 'spec.transitions must be struct array or cell array of strings');
+    end
+
+    % Parse string format: 'From -> To: guard' or 'From -> To'
+    transitions = struct('from',{}, 'to',{}, 'guard',{}, 'action',{}, 'event',{}, 'order',{});
+
+    % Default transition to initial state
+    transitions(1).from = '';
+    transitions(1).to = spec.initial;
+    transitions(1).guard = '';
+    transitions(1).action = '';
+    transitions(1).event = '';
+    transitions(1).order = 1;
+
+    for i = 1:numel(raw)
+        s = strtrim(raw{i});
+        % Parse 'From -> To: guard' or 'From -> To'
+        parts = regexp(s, '^\s*(\S+)\s*->\s*(\S+)\s*(?::\s*(.+))?\s*$', 'tokens', 'once');
+        if isempty(parts)
+            warning('stateflowBuilder:parseFail', 'Cannot parse transition: "%s"', s);
+            continue;
+        end
+        idx = numel(transitions) + 1;
+        transitions(idx).from = parts{1};
+        transitions(idx).to = parts{2};
+        if numel(parts) >= 3 && ~isempty(parts{3})
+            transitions(idx).guard = parts{3};
+        else
+            transitions(idx).guard = '';
+        end
+        transitions(idx).action = '';
+        transitions(idx).event = '';
+        transitions(idx).order = 1;
+    end
 end

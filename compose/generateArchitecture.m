@@ -53,7 +53,7 @@ prof = createXToSimProfile();
 %% Create architecture model
 archName = [plan.name '_arch'];
 
-% Close if already exists
+% Idempotency: close and delete if already exists (from prior run)
 try
     existingMdl = systemcomposer.loadModel(archName);
     close(existingMdl);
@@ -61,6 +61,12 @@ catch
 end
 if bdIsLoaded(archName)
     close_system(archName, 0);
+end
+% Remove stale .slx to prevent createModel from erroring on existing file
+archFile = which([archName '.slx']);
+if ~isempty(archFile)
+    delete(archFile);
+    fprintf('generateArchitecture: Removed stale %s (idempotent recreate)\n', archFile);
 end
 
 archMdl = systemcomposer.createModel(archName, 'Architecture');

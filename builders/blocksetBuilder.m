@@ -330,7 +330,7 @@ meta.block_type = get_param(blkPath, 'BlockType');
 meta.library = spec.library;
 
 % Input ports
-meta.input_ports = struct('name', {}, 'index', {});
+meta.input_ports = struct('name', {}, 'index', {}, 'description', {});
 for i = 1:nInputs
     if isfield(spec, 'inputNames') && numel(spec.inputNames) >= i
         meta.input_ports(i).name = spec.inputNames{i};
@@ -338,10 +338,15 @@ for i = 1:nInputs
         meta.input_ports(i).name = sprintf('in_%d', i);
     end
     meta.input_ports(i).index = i;
+    if isfield(spec, 'inputDescriptions') && numel(spec.inputDescriptions) >= i
+        meta.input_ports(i).description = spec.inputDescriptions{i};
+    else
+        meta.input_ports(i).description = '';
+    end
 end
 
 % Output ports
-meta.output_ports = struct('name', {}, 'index', {});
+meta.output_ports = struct('name', {}, 'index', {}, 'description', {});
 for i = 1:nOutputs
     if isfield(spec, 'outputNames') && numel(spec.outputNames) >= i
         meta.output_ports(i).name = spec.outputNames{i};
@@ -349,6 +354,11 @@ for i = 1:nOutputs
         meta.output_ports(i).name = sprintf('out_%d', i);
     end
     meta.output_ports(i).index = i;
+    if isfield(spec, 'outputDescriptions') && numel(spec.outputDescriptions) >= i
+        meta.output_ports(i).description = spec.outputDescriptions{i};
+    else
+        meta.output_ports(i).description = '';
+    end
 end
 
 % Physical ports (Simscape)
@@ -401,7 +411,7 @@ info.params_set = numel(fieldnames(setParams));
 info.params_failed = numel(paramFields) - numel(fieldnames(setParams));
 
 %% Build standardized interface for composeModel
-inputPortsIface = struct('name',{}, 'type',{}, 'unit',{}, 'port_index',{}, 'domain',{}, 'port_id',{});
+inputPortsIface = struct('name',{}, 'type',{}, 'unit',{}, 'port_index',{}, 'domain',{}, 'port_id',{}, 'description',{});
 for i = 1:numel(meta.input_ports)
     inputPortsIface(i).name = meta.input_ports(i).name;
     inputPortsIface(i).type = 'signal';
@@ -409,8 +419,13 @@ for i = 1:numel(meta.input_ports)
     inputPortsIface(i).port_index = meta.input_ports(i).index;
     inputPortsIface(i).domain = '';
     inputPortsIface(i).port_id = '';
+    if isfield(meta.input_ports, 'description') && ~isempty(meta.input_ports(i).description)
+        inputPortsIface(i).description = meta.input_ports(i).description;
+    else
+        inputPortsIface(i).description = '';
+    end
 end
-outputPortsIface = struct('name',{}, 'type',{}, 'unit',{}, 'port_index',{}, 'domain',{}, 'port_id',{});
+outputPortsIface = struct('name',{}, 'type',{}, 'unit',{}, 'port_index',{}, 'domain',{}, 'port_id',{}, 'description',{});
 for i = 1:numel(meta.output_ports)
     outputPortsIface(i).name = meta.output_ports(i).name;
     outputPortsIface(i).type = 'signal';
@@ -418,6 +433,11 @@ for i = 1:numel(meta.output_ports)
     outputPortsIface(i).port_index = meta.output_ports(i).index;
     outputPortsIface(i).domain = '';
     outputPortsIface(i).port_id = '';
+    if isfield(meta.output_ports, 'description') && ~isempty(meta.output_ports(i).description)
+        outputPortsIface(i).description = meta.output_ports(i).description;
+    else
+        outputPortsIface(i).description = '';
+    end
 end
 conservingIface = struct('name',{}, 'domain',{}, 'port_id',{}, 'direction',{});
 if meta.is_simscape
@@ -472,8 +492,7 @@ licenseMap = {
     'nesl_utility',     'Simscape',                   'Simscape'
     'sm_lib',           'Simscape_Multibody',         'Simscape Multibody'
     'sdl_lib',          'Simscape_Driveline',         'Simscape Driveline'
-    'aerolibatmos',     'Aerospace_Blockset',         'Aerospace Blockset'
-    'aerolibguidance',  'Aerospace_Blockset',         'Aerospace Blockset'
+    'aerolib',          'Aerospace_Blockset',         'Aerospace Blockset'
     'aaborig',          'Aerospace_Blockset',         'Aerospace Blockset'
     'powerlib',         'Simscape_Electrical',        'Simscape Electrical'
     'robotics',         'Robotics_System_Toolbox',    'Robotics System Toolbox'

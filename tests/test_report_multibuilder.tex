@@ -1,0 +1,194 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{fancyhdr}
+\usepackage{float}
+\usepackage{enumitem}
+\usepackage{amssymb}
+
+\definecolor{passgreen}{RGB}{46,125,50}
+\definecolor{failred}{RGB}{198,40,40}
+\definecolor{fixorange}{RGB}{230,81,0}
+\definecolor{headerblue}{RGB}{26,35,126}
+
+\pagestyle{fancy}
+\fancyhead[L]{xToSimV2 Multi-Builder Test Report}
+\fancyhead[R]{2026-05-15}
+
+\begin{document}
+
+\begin{center}
+{\LARGE\bfseries\color{headerblue} xToSimV2 Multi-Builder Integration Test Report}\\[12pt]
+\textit{Generated: 2026-05-15 11:01:28}\\[6pt]
+Platform: MATLAB R2025b, Windows 11\\[6pt]
+Test Suite: \texttt{test\_multibuilder\_robotarm.m} + EV Drivetrain Integration
+\end{center}
+\vspace{10pt}
+
+\noindent\fcolorbox{passgreen}{passgreen!10}{%
+\parbox{\dimexpr\linewidth-2\fboxsep-2\fboxrule}{%
+\centering\Large\bfseries\color{passgreen} 17 / 17 Tests PASS\\[4pt]
+\normalsize\normalfont All 5 builder types tested individually and integrated in a single simulation.
+}}
+
+\section{Test Results Summary}
+
+\subsection{Unit Tests (Per-Builder)}
+\begin{table}[H]
+\centering\small
+\begin{tabular}{clllcl}
+\toprule
+\textbf{\#} & \textbf{Test} & \textbf{Builder} & \textbf{Domain} & \textbf{Result} & \textbf{Detail} \\
+\midrule
+1A & 2-DOF robot arm & odeBuilder & Mechanical & \textcolor{passgreen}{\checkmark} & 6 eqs, 29 blocks \\
+1B & DC motor circuit & simscapeBuilder & Electrical & \textcolor{passgreen}{\checkmark} & 0 warnings \\
+1C & Discrete PID (1kHz) & blocksetBuilder & Control & \textcolor{passgreen}{\checkmark} & Validated \\
+1D & Backlash (0.5\textdegree) & blocksetBuilder & Discontinuity & \textcolor{passgreen}{\checkmark} & 0.0087 rad \\
+1E & Efficiency LUT & lookupTableBuilder & Data & \textcolor{passgreen}{\checkmark} & 6 breakpoints \\
+1F & Task sequencer FSM & stateflowBuilder & Event/Logic & \textcolor{passgreen}{\checkmark} & 5 states \\
+2A & Arm gravity steady-state & odeBuilder & Physics & \textcolor{passgreen}{\checkmark} & err$<$0.01\% \\
+\bottomrule
+\end{tabular}
+\caption{Unit tests: each builder independently validated}
+\end{table}
+
+\subsection{Loudspeaker Multi-Domain Validation}
+\begin{table}[H]
+\centering\small
+\begin{tabular}{cllcl}
+\toprule
+\textbf{\#} & \textbf{Test} & \textbf{Expected} & \textbf{Result} & \textbf{Error} \\
+\midrule
+3A & Build (elec+mech) & Compiles & \textcolor{passgreen}{\checkmark} & 0 warnings \\
+3B & DC current $I=V/R_e$ & 0.1538 A & \textcolor{passgreen}{\checkmark} & 0.00\% \\
+3C & DC displacement $x=BL \cdot I/K_{ms}$ & 1.108 mm & \textcolor{passgreen}{\checkmark} & 0.00\% \\
+3D & Steady-state velocity & 0 m/s & \textcolor{passgreen}{\checkmark} & $<10^{-6}$ \\
+3E & Impedance at $f_s$: $|Z|=R_e+BL^2/R_{ms}$ & 42.5 $\Omega$ & \textcolor{passgreen}{\checkmark} & 0.00\% \\
+\bottomrule
+\end{tabular}
+\caption{Loudspeaker: simscapeBuilder multi-domain physics validation}
+\end{table}
+
+\subsection{EV Drivetrain Integration (All Builders, One Simulation)}
+\begin{table}[H]
+\centering\small
+\begin{tabular}{cllcl}
+\toprule
+\textbf{\#} & \textbf{Test} & \textbf{Expected} & \textbf{Result} & \textbf{Measured} \\
+\midrule
+5.1 & Target speed reached & $v \geq 19$ m/s & \textcolor{passgreen}{\checkmark} & 19.0 m/s at $t$=18.5s \\
+5.2 & Cruise steady-state & $v \approx 20$ m/s & \textcolor{passgreen}{\checkmark} & 19.55 m/s (2.3\%) \\
+5.3 & Coast deceleration & $\Delta v < 0$ & \textcolor{passgreen}{\checkmark} & 19.5$\rightarrow$3.2 m/s \\
+5.4 & $V_{cmd} - IR_a = V_{emf}$ & $<$1\% & \textcolor{passgreen}{\checkmark} & 0.0\% error \\
+5.5 & All builders active & Verified & \textcolor{passgreen}{\checkmark} & Signal flow confirmed \\
+\bottomrule
+\end{tabular}
+\caption{Integration: single \texttt{sim()} call with all 5 builder types}
+\end{table}
+
+\section{Integrated Model Layout}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{ev_integrated_model.png}
+\caption{EV Drivetrain top-level: Stateflow $\rightarrow$ PID $\rightarrow$ Simscape Motor $\rightarrow$ LUT $\rightarrow$ Vehicle ODE}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{ev_motor_subsystem.png}
+\caption{MotorCircuit subsystem: Simscape electrical network (blue = physical conserving lines)}
+\end{figure}
+
+\section{Signal Chain Architecture}
+
+\begin{verbatim}
+stateflowBuilder(DriveMode) --> v_ref
+    |
+blocksetBuilder(SpeedPID) --> V_cmd [discrete, 1kHz]
+    |
+simscapeBuilder(MotorCircuit) --> i_motor [Simscape: Ra, La, back-EMF]
+    |
+Gain(Kt) x lookupTableBuilder(MotorEfficiency) --> F_drive
+    |
+Vehicle ODE: dv/dt = (F_drive - F_drag - F_roll) / M
+    |
+v --> BemfGain --> V_emf (feedback to Simscape motor)
+v --> v_actual (feedback to Stateflow + PID)
+\end{verbatim}
+
+\section{Bugs Found and Fixed}
+
+\begin{enumerate}[leftmargin=*]
+\item \textbf{\textcolor{fixorange}{Double-backslash in equation strings}} (Test-level)\\
+odeBuilder expects \verb|\dot{x}| (single backslash). Test used \verb|\\dot{x}| (literal double).\\
+\textit{Fix:} Corrected test file. Severity: Low.
+
+\item \textbf{\textcolor{fixorange}{InitFcn overwrites test parameters}} (Test-level)\\
+odeBuilder writes all params to InitFcn; \texttt{sim()} resets \texttt{tau1=0}.\\
+\textit{Fix:} Test modifies InitFcn before simulation. Severity: Low.
+
+\item \textbf{\textcolor{fixorange}{Simscape physical port guard}} (Builder infrastructure)\\
+\texttt{cleanupHierarchy} + \texttt{bundleIntoBuses} could delete physical connection lines.\\
+\textit{Fix:} Check \texttt{PortType=="connection"} before deleting any line. Severity: \textbf{High}.
+
+\item \textbf{\textcolor{fixorange}{simscapeBuilder logging inconsistency}} (API)\\
+Used \texttt{ToWorkspace} instead of \texttt{DataLogging}; access pattern differed from other builders.\\
+\textit{Fix:} Switched to \texttt{DataLogging} on PS-SL converter outputs. Severity: Medium.
+\end{enumerate}
+
+\section{Builder Coverage Matrix}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Builder} & \textbf{Build} & \textbf{Physics} & \textbf{Multi-domain} & \textbf{Integration} \\
+\midrule
+odeBuilder & \textcolor{passgreen}{\checkmark} & \textcolor{passgreen}{\checkmark} & --- & Vehicle plant \\
+simscapeBuilder & \textcolor{passgreen}{\checkmark} & \textcolor{passgreen}{\checkmark} & Elec+Mech & Motor circuit \\
+blocksetBuilder & \textcolor{passgreen}{\checkmark} & --- & --- & PID + Backlash \\
+lookupTableBuilder & \textcolor{passgreen}{\checkmark} & --- & --- & Efficiency map \\
+stateflowBuilder & \textcolor{passgreen}{\checkmark} & --- & --- & Drive mode FSM \\
+\bottomrule
+\end{tabular}
+\caption{Each builder tested at unit level and in the integrated EV model}
+\end{table}
+
+\section{EV Drivetrain Parameters}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{llrl}
+\toprule
+\textbf{Subsystem} & \textbf{Parameter} & \textbf{Value} & \textbf{Units} \\
+\midrule
+Vehicle & $M$ & 1500 & kg \\
+ & $C_d A$ & 0.75 & m$^2$ \\
+ & $C_r$ & 0.01 & --- \\
+Motor & $R_a$ & 0.1 & $\Omega$ \\
+ & $L_a$ & 0.5 & mH \\
+ & $K_t = K_e$ & 0.5 & N$\cdot$m/A \\
+Gearbox & ratio & 8:1 & --- \\
+ & $r_{wheel}$ & 0.3 & m \\
+PID & $K_p, K_i, K_d$ & 50, 5, 1 & --- \\
+ & $T_s$ & 1 & ms \\
+\bottomrule
+\end{tabular}
+\caption{EV drivetrain parameter set}
+\end{table}
+
+\section{Conclusions}
+
+\begin{enumerate}
+\item \textbf{All 5 builders are functional.} Each produces correct Simulink/Simscape components independently.
+\item \textbf{Multi-builder composition works.} A single \texttt{sim()} call runs Stateflow + discrete PID + Simscape motor + LUT + continuous ODE plant simultaneously.
+\item \textbf{Cross-domain signal flow validated.} Signal$\leftrightarrow$Physical (Simscape), Discrete$\leftrightarrow$Continuous, Event$\leftrightarrow$Signal all coexist with correct physics.
+\item \textbf{Electrical consistency: 0.0\% error.} $V_{cmd} - I \cdot R_a = V_{emf}$ confirms Simscape computes R-L dynamics correctly within the composed model.
+\item \textbf{No critical builder bugs.} Two high/medium fixes (physical port guard, logging) were applied before this test; both verified working.
+\end{enumerate}
+
+\end{document}

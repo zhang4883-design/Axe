@@ -1,0 +1,109 @@
+\documentclass[11pt]{article}
+\usepackage{graphicx, booktabs, hyperref, amsmath, geometry, xcolor, longtable, tabularx, array}
+\geometry{margin=1in}
+\title{Validation Report: inductionmotorplant\_mdl}
+\author{xToSimV2 Pipeline (Fu Zhang, MathWorks)}
+\date{2026-05-19 11:30:52}
+\begin{document}
+\maketitle
+\vspace{-1em}
+\begin{quote}
+\textbf{Source:} Simulink / MATLAB Dynamic Induction Motor Model for Use as A Teaching and Research Tool
+\\ Aleck W. Leedy
+\\ \emph{International Journal of Soft Computing and Engineering (IJSCE), Vol.3, Issue-4, September 2013}
+\end{quote}
+\begin{abstract}
+Dynamic model of the system. 5 state variables (d-axis stator flux linkage, q-axis stator flux linkage, d-axis rotor flux linkage, q-axis rotor flux linkage, rotor angular velocity (electrical)). 4 physical subsystems (Flux Linkages, Current Algebra, Electromagnetic Torque, Mechanical Dynamics).
+\end{abstract}
+\section{Model Structure}
+\begin{table}[h]\centering\caption{Subsystem Decomposition}
+\begin{tabularx}{\textwidth}{l l l X r}\toprule
+Subsystem & Domain & Equations & Source & Report \\\midrule
+FluxLinkages & Electromagnetic & $\dot{\lambda}_{ds},\, \dot{\lambda}_{qs},\, \dot{\lambda}_{dr},\, \dot{\lambda}_{qr}$ & Eqs. 28-31 & (1)-(4) \\
+CurrentAlgebra & Electrical & $i_{ds},\, i_{qs},\, i_{dr},\, i_{qr}$ & Eqs. 15-18 & (5)-(8) \\
+ElectromagneticTorque & Electromagnetic & $T_{e}$ & Eq. 19 & (9) \\
+MechanicalDynamics & Mechanical & $\dot{wr}$ & Eq. 20 & (10) \\
+\bottomrule\end{tabularx}\end{table}
+\begin{figure}[h]\centering
+\includegraphics[width=\textwidth]{figures/model_toplevel.png}
+\caption{Top-level model}\end{figure}
+\section{Governing Equations}
+\subsection{Flux Linkages}
+\begin{align}
+  \dot{\lambda}_{ds} &= v_{ds} - c_{1} \cdot \lambda_{ds} + c_{2} \cdot \lambda_{dr} + we \cdot \lambda_{qs} \\
+  \dot{\lambda}_{qs} &= v_{qs} - c_{1} \cdot \lambda_{qs} + c_{2} \cdot \lambda_{qr} - we \cdot \lambda_{ds} \\
+  \dot{\lambda}_{dr} &= -c_{3} \cdot \lambda_{dr} + c_{4} \cdot \lambda_{ds} + (we-wr) \cdot \lambda_{qr} \\
+  \dot{\lambda}_{qr} &= -c_{3} \cdot \lambda_{qr} + c_{4} \cdot \lambda_{qs} - (we-wr) \cdot \lambda_{dr}
+\end{align}
+\subsection{Current Algebra}
+\begin{align}
+  i_{ds} &= d_{1} \cdot \lambda_{ds} - d_{2} \cdot \lambda_{dr} \\
+  i_{qs} &= d_{1} \cdot \lambda_{qs} - d_{2} \cdot \lambda_{qr} \\
+  i_{dr} &= d_{3} \cdot \lambda_{dr} - d_{2} \cdot \lambda_{ds} \\
+  i_{qr} &= d_{3} \cdot \lambda_{qr} - d_{2} \cdot \lambda_{qs}
+\end{align}
+\subsection{Electromagnetic Torque}
+\begin{align}
+  T_{e} &= c_{5} \cdot (i_{qs} \cdot i_{dr} - i_{ds} \cdot i_{qr})
+\end{align}
+\subsection{Mechanical Dynamics}
+\begin{align}
+  \dot{wr} &= c_{6} \cdot (T_{e} - TL)
+\end{align}
+\section{Parameters}
+\begin{table}[h]\centering\caption{Model Parameters}
+\begin{tabular}{l c r l l}\toprule
+Parameter & Symbol & Value & Unit & Description \\\midrule
+ & $$ &  &  &  \\
+\bottomrule\end{tabular}\end{table}
+\section{Interconnections}
+\begin{table}[h]\centering\caption{Signal Routing}
+\begin{tabularx}{\textwidth}{l l l X}\toprule
+Source & Signal & Destination & Notes \\\midrule
+[input] vds & vds & FluxLinkages & External \\
+[input] vqs & vqs & FluxLinkages & External \\
+[input] we & we & FluxLinkages & External \\
+MechanicalDynamics & wr & FluxLinkages &  \\
+FluxLinkages & lamdr & CurrentAlgebra &  \\
+FluxLinkages & lamds & CurrentAlgebra &  \\
+FluxLinkages & lamqr & CurrentAlgebra &  \\
+FluxLinkages & lamqs & CurrentAlgebra &  \\
+CurrentAlgebra & idr & ElectromagneticTorque &  \\
+CurrentAlgebra & ids & ElectromagneticTorque &  \\
+CurrentAlgebra & iqr & ElectromagneticTorque &  \\
+CurrentAlgebra & iqs & ElectromagneticTorque &  \\
+[input] TL & TL & MechanicalDynamics & External \\
+ElectromagneticTorque & Te & MechanicalDynamics &  \\
+\bottomrule\end{tabularx}\end{table}
+\section{Comparison with Source}
+\section{Validation Results}
+\section{Simulation Results}
+\begin{figure}[h]\centering
+\includegraphics[width=0.9\textwidth]{figures/fig_fluxlinkages.png}
+\caption{Flux Linkages response}
+\end{figure}
+\begin{figure}[h]\centering
+\includegraphics[width=0.9\textwidth]{figures/fig_currentalgebra.png}
+\caption{Current Algebra response}
+\end{figure}
+\begin{figure}[h]\centering
+\includegraphics[width=0.9\textwidth]{figures/fig_electromagnetictorque.png}
+\caption{Electromagnetic Torque response}
+\end{figure}
+\begin{figure}[h]\centering
+\includegraphics[width=0.9\textwidth]{figures/fig_mechanicaldynamics.png}
+\caption{Mechanical Dynamics response}
+\end{figure}
+\clearpage
+\section{Overall Result}
+\textbf{No tests evaluated.}
+\section{Files}
+\begin{table}[h]\centering
+\begin{tabularx}{\textwidth}{l X}\toprule
+File & Description \\\midrule
+\texttt{report.html} & Validation report (HTML) \\
+\texttt{report.tex} & Validation report (LaTeX source) \\
+\texttt{report.pdf} & Validation report (PDF) \\
+\texttt{figures/} & Model screenshots and simulation plots \\
+\bottomrule\end{tabularx}\end{table}
+\end{document}

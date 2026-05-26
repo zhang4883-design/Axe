@@ -23,6 +23,9 @@ function iface = buildInterface(name, builder, modelName, ports)
 %                            For odeBuilder: the Constant block name (e.g., 'Ft' when interface name is 'Ft_drive')
 %                            For blocksetBuilder: the SubSystem block name (e.g., 'PID Controller')
 %                            If empty, materializePorts uses .name for block search.
+%           .description   - (optional) short phrase describing signal purpose
+%                            e.g., 'body-frame velocity vector [u,v,w] (m/s)'
+%                            Used for diagnostics and LLM-guided wiring decisions.
 %       .outputs    - (optional) struct array of output port descriptors:
 %           (same fields as inputs, internal_name maps to Integrator/Outport block name)
 %       .conserving - (optional) struct array of exposed conserving ports:
@@ -80,7 +83,7 @@ if isfield(ports, 'inputs') && ~isempty(ports.inputs)
     iface.inputs = normalizePortArray(ports.inputs, 'input');
 else
     iface.inputs = struct('name',{}, 'type',{}, 'unit',{}, 'port_index',{}, ...
-        'domain',{}, 'port_id',{});
+        'domain',{}, 'port_id',{}, 'internal_name',{}, 'description',{});
 end
 
 %% Process signal outputs
@@ -88,7 +91,7 @@ if isfield(ports, 'outputs') && ~isempty(ports.outputs)
     iface.outputs = normalizePortArray(ports.outputs, 'output');
 else
     iface.outputs = struct('name',{}, 'type',{}, 'unit',{}, 'port_index',{}, ...
-        'domain',{}, 'port_id',{});
+        'domain',{}, 'port_id',{}, 'internal_name',{}, 'description',{});
 end
 
 %% Process conserving ports
@@ -106,7 +109,7 @@ function arr = normalizePortArray(raw, direction)
     arr = struct('name',cell(1,nPorts), 'type',cell(1,nPorts), ...
         'unit',cell(1,nPorts), 'port_index',cell(1,nPorts), ...
         'domain',cell(1,nPorts), 'port_id',cell(1,nPorts), ...
-        'internal_name',cell(1,nPorts));
+        'internal_name',cell(1,nPorts), 'description',cell(1,nPorts));
 
     for i = 1:nPorts
         % Name (required)
@@ -156,6 +159,13 @@ function arr = normalizePortArray(raw, direction)
             arr(i).internal_name = char(raw(i).internal_name);
         else
             arr(i).internal_name = '';
+        end
+
+        % Description (optional: short phrase describing signal purpose)
+        if isfield(raw, 'description') && ~isempty(raw(i).description)
+            arr(i).description = char(raw(i).description);
+        else
+            arr(i).description = '';
         end
     end
 end

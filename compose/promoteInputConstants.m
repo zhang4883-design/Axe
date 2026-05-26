@@ -201,11 +201,12 @@ for i = 1:numel(topConsts)
     end
 end
 
-% Check Steps by Name (e.g., 'Step_TL', 'TL_step')
+% Check Steps by Name — match exact name or word-boundary pattern
+% (e.g., 'TL' matches 'Step_TL' or 'TL_step' but NOT 'TLoad' or 'ATL')
 topSteps = find_system(mdl, 'SearchDepth', 1, 'BlockType', 'Step');
 for i = 1:numel(topSteps)
     nm = get_param(topSteps{i}, 'Name');
-    if strcmp(nm, varName) || contains(nm, varName)
+    if strcmp(nm, varName) || ~isempty(regexp(nm, ['(^|[_\W])' varName '($|[_\W])'], 'once'))
         exists = true; return;
     end
 end
@@ -214,7 +215,7 @@ end
 topFW = find_system(mdl, 'SearchDepth', 1, 'BlockType', 'FromWorkspace');
 for i = 1:numel(topFW)
     nm = get_param(topFW{i}, 'Name');
-    if strcmp(nm, varName) || contains(nm, varName)
+    if strcmp(nm, varName) || ~isempty(regexp(nm, ['(^|[_\W])' varName '($|[_\W])'], 'once'))
         exists = true; return;
     end
 end

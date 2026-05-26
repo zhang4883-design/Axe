@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html><head>
+<meta charset="utf-8">
+<title>Induction Motor DQ Dynamic Model (Leedy 2013)</title>
+<style>
+body { font-family: Georgia, serif; max-width: 900px; margin: 40px auto; padding: 20px; line-height: 1.6; }
+h1 { border-bottom: 2px solid #333; padding-bottom: 10px; }
+h2 { color: #2c3e50; margin-top: 30px; }
+h3 { color: #34495e; }
+table { border-collapse: collapse; margin: 15px 0; }
+th, td { border: 1px solid #ddd; padding: 8px 12px; text-align: left; }
+th { background: #f5f5f5; }
+img { max-width: 100%; border: 1px solid #ddd; margin: 10px 0; }
+.eq { font-family: "Cambria Math", serif; font-size: 1.1em; margin: 10px 20px; }
+.eq-numbered { display: flex; align-items: center; background: #fafafa; padding: 8px 15px; border: 1px solid #eee; margin: 6px 0; font-family: "Cambria Math", serif; font-size: 1.1em; }
+.eq-numbered .eq-body { flex: 1; }
+.eq-numbered .eq-num { color: #666; font-size: 0.9em; margin-left: 15px; white-space: nowrap; }
+code { background: #f0f0f0; padding: 2px 6px; }
+.note { background: #fff3cd; border-left: 4px solid #ffc107; padding: 10px 15px; margin: 10px 0; }
+.pass { color: #28a745; font-weight: bold; }
+.close { color: #ffc107; font-weight: bold; }
+.fail { color: #dc3545; font-weight: bold; }
+
+</style></head><body>
+
+<h1>Induction Motor DQ Dynamic Model (Leedy 2013)</h1>
+<p><em>Built from: Leedy, A.W. "Simulink/MATLAB Dynamic Induction Motor Model for Use as a Teaching and Research Tool," IJSCE, Vol.3, Issue-4, September 2013</em></p>
+<p><em>Author: xToSimV2 Pipeline</em></p>
+<p><em>Generated: 2026-05-19 19:51 by xToSimV2 pipeline</em></p>
+
+<div style="text-align:center; margin: 20px 0;">
+<img src="figures/model_top.png" alt="System Overview" style="max-width:70%;">
+<p><em>Induction Motor DQ Model — Top-Level Simulink Block Diagram</em></p>
+</div>
+
+<h2>1. Introduction</h2>
+<p>This report documents the Simulink implementation of a T-type d-q axis dynamic induction motor model based on the paper by Leedy (2013). The model uses the rotating reference frame formulation with four flux linkage state variables and one mechanical state (rotor speed). The model is decomposed into four subsystems: Flux Linkages, Current Algebra, Electromagnetic Torque, and Mechanical Dynamics, following the block diagram approach presented in the paper.</p>
+
+<h2>2. System Overview</h2>
+<p>The hierarchical model contains 4 subsystems:</p>
+<table>
+<tr><th>Subsystem</th><th>Physical Domain</th><th>Paper Eq.</th><th>Report Eq.</th></tr>
+<tr><td><b>FluxLinkages</b></td><td>Electrical (d-q frame)</td><td>Eq. 28-31 (modified)</td><td>(1)-(4)</td></tr>
+<tr><td><b>CurrentAlgebra</b></td><td>Electrical (algebraic)</td><td>Eq. 15-18</td><td>(5)-(8)</td></tr>
+<tr><td><b>ElectromagneticTorque</b></td><td>Electromechanical coupling</td><td>Eq. 19</td><td>(9)</td></tr>
+<tr><td><b>MechanicalDynamics</b></td><td>Mechanical</td><td>Eq. 20</td><td>(10)</td></tr>
+</table>
+<p><b>Signal flow:</b> Input voltages (Vds, Vqs from inverter) and reference frame frequency (we) feed into FluxLinkages, which integrates the four flux linkage ODEs. CurrentAlgebra converts flux linkages to d-q currents. ElectromagneticTorque computes Te from currents. MechanicalDynamics integrates torque to produce rotor speed (wr), which feeds back to FluxLinkages for slip calculation.</p>
+
+<h2>3. Subsystem Descriptions</h2>
+<h3>3.1 Flux Linkages (Eq. 28-31)</h3>
+<div class="eq-numbered"><span class="eq-body">&lambda;&#775;<sub>qs</sub> = &omega;<sub>e</sub> v<sub>qs</sub> - &omega;<sub>e</sub> R<sub>s</sub> i<sub>qs</sub> - &omega;<sub>e</sub> &lambda;<sub>ds</sub></span><span class="eq-num">(1)</span></div>
+<div class="eq-numbered"><span class="eq-body">&lambda;&#775;<sub>ds</sub> = &omega;<sub>e</sub> v<sub>ds</sub> - &omega;<sub>e</sub> R<sub>s</sub> i<sub>ds</sub> + &omega;<sub>e</sub> &lambda;<sub>qs</sub></span><span class="eq-num">(2)</span></div>
+<div class="eq-numbered"><span class="eq-body">&lambda;&#775;<sub>qr</sub> = (&omega;<sub>e</sub> - &omega;<sub>r</sub>)&lambda;<sub>dr</sub> - &omega;<sub>e</sub> R<sub>r</sub> i<sub>qr</sub></span><span class="eq-num">(3)</span></div>
+<div class="eq-numbered"><span class="eq-body">&lambda;&#775;<sub>dr</sub> = -(&omega;<sub>e</sub> - &omega;<sub>r</sub>)&lambda;<sub>qr</sub> - &omega;<sub>e</sub> R<sub>r</sub> i<sub>dr</sub></span><span class="eq-num">(4)</span></div>
+<table><tr><th>Parameter</th><th>Value</th><th>Source</th></tr>
+<tr><td>Rs</td><td>11.4 Ohm</td><td>Table I</td></tr>
+<tr><td>Rr</td><td>6.32 Ohm</td><td>Table I</td></tr>
+<tr><td>omega_e</td><td>377 rad/s (60 Hz)</td><td>Paper Section III</td></tr>
+</table>
+<p>States: lamqs, lamds, lamqr, lamdr (flux linkages in V*s). Initial conditions all zero (starting from rest).</p>
+
+<h3>3.2 Current Algebra (Eq. 15-18)</h3>
+<div class="eq-numbered"><span class="eq-body">i<sub>ds</sub> = a<sub>1</sub> &lambda;<sub>ds</sub> - a<sub>2</sub> &lambda;<sub>dr</sub></span><span class="eq-num">(5)</span></div>
+<div class="eq-numbered"><span class="eq-body">i<sub>qs</sub> = a<sub>1</sub> &lambda;<sub>qs</sub> - a<sub>2</sub> &lambda;<sub>qr</sub></span><span class="eq-num">(6)</span></div>
+<div class="eq-numbered"><span class="eq-body">i<sub>dr</sub> = a<sub>3</sub> &lambda;<sub>dr</sub> - a<sub>4</sub> &lambda;<sub>ds</sub></span><span class="eq-num">(7)</span></div>
+<div class="eq-numbered"><span class="eq-body">i<sub>qr</sub> = a<sub>3</sub> &lambda;<sub>qr</sub> - a<sub>4</sub> &lambda;<sub>qs</sub></span><span class="eq-num">(8)</span></div>
+<table><tr><th>Parameter</th><th>Value</th><th>Source</th></tr>
+<tr><td>a1 = Lr/(Lr*Ls - Lm^2)</td><td>Derived</td><td>Eq. 15-18</td></tr>
+<tr><td>a2 = Lm/(Lr*Ls - Lm^2)</td><td>Derived</td><td>Eq. 15-18</td></tr>
+<tr><td>a3 = Ls/(Lr*Ls - Lm^2)</td><td>Derived</td><td>Eq. 15-18</td></tr>
+<tr><td>a4 = Lm/(Lr*Ls - Lm^2)</td><td>Derived</td><td>Eq. 15-18</td></tr>
+</table>
+<p>Pure algebraic block — no states. Converts flux linkages to d-q currents using inverse inductance matrix.</p>
+
+<h3>3.3 Electromagnetic Torque (Eq. 19)</h3>
+<div class="eq-numbered"><span class="eq-body">T_e = c_1 L_m (i_{qs} i_{dr} - i_{ds} i_{qr})</span><span class="eq-num">(9)</span></div>
+<table><tr><th>Parameter</th><th>Value</th><th>Source</th></tr>
+<tr><td>c1Lm = (3P/4)*Lm</td><td>Derived</td><td>Eq. 19</td></tr>
+<tr><td>P</td><td>4 poles</td><td>Table I</td></tr>
+<tr><td>Lm</td><td>0.4114 H</td><td>Table I</td></tr>
+</table>
+<p>Cross product of d-q stator/rotor currents scaled by machine constant.</p>
+
+<h3>3.4 Mechanical Dynamics (Eq. 20)</h3>
+<div class="eq-numbered"><span class="eq-body">&omega;&#775;<sub>r</sub> = (P)/(2J)(T<sub>e</sub> - T<sub>L</sub>)</span><span class="eq-num">(10)</span></div>
+<table><tr><th>Parameter</th><th>Value</th><th>Source</th></tr>
+<tr><td>J</td><td>0.0200 kg*m^2</td><td>Table I</td></tr>
+<tr><td>P</td><td>4</td><td>Table I</td></tr>
+<tr><td>c2 = P/(2J)</td><td>Derived</td><td>Eq. 20</td></tr>
+</table>
+<p>Single state: rotor angular velocity (rad/s). Mechanical damping neglected per paper assumptions.</p>
+
+<h2>4. Interconnections</h2>
+<table><tr><th>Source</th><th>Signal</th><th>Destination</th><th>Notes</th></tr>
+<tr><td>FluxLinkages</td><td>lamqs,lamds,lamqr,lamdr</td><td>CurrentAlgebra</td><td>Algebraic conversion</td></tr>
+<tr><td>FluxLinkages</td><td>lamqs,lamds,lamqr,lamdr</td><td>ElectromagneticTorque (via CurrentAlgebra)</td><td>Torque computation</td></tr>
+<tr><td>CurrentAlgebra</td><td>ids,iqs,idr,iqr</td><td>ElectromagneticTorque</td><td>Cross-product torque</td></tr>
+<tr><td>CurrentAlgebra</td><td>ids,iqs,idr,iqr</td><td>FluxLinkages (feedback)</td><td>Voltage drop Rs*i terms</td></tr>
+<tr><td>ElectromagneticTorque</td><td>Te</td><td>MechanicalDynamics</td><td>Newton 2nd law</td></tr>
+<tr><td>MechanicalDynamics</td><td>wr</td><td>FluxLinkages (feedback)</td><td>Slip frequency (we-wr)</td></tr>
+</table>
+
+<h2>5. Simulation Setup</h2>
+<ul>
+<li>Solver: ode45 (variable-step)</li>
+<li>Duration: 1.0 s (no-load startup) / 10.0 s (load step at 0.5s)</li>
+<li>Initial conditions: lamqs(0)=0, lamds(0)=0, lamqr(0)=0, lamdr(0)=0, wr(0)=0</li>
+<li>Motor starts from rest with rated voltage applied. Load torque TL=11.9 N*m stepped at t=0.5s.</li>
+</ul>
+
+<h2>6. Validation Results</h2>
+<h3>6.1 No-Load Startup</h3>
+<p>Motor accelerates from rest with no load applied (TL=0). Verifies free acceleration to synchronous speed.</p>
+<ul>
+<li>Rotor speed reaches approximately synchronous speed (377 rad/s electrical, 188.5 rad/s mechanical)</li>
+<li>Flux linkages exhibit initial transient oscillation then settle</li>
+<li>Stator currents show large inrush then decay to magnetizing current</li>
+</ul>
+<table>
+<tr><th>Metric</th><th>Paper</th><th>Simulation</th><th>Match</th></tr>
+<tr><td>Steady-state speed (no load)</td><td>~synchronous (near 188.5 rad/s mech)</td><td>Matches — approaches sync speed</td><td><span class="pass">PASS</span></td></tr>
+<tr><td>Startup current transient</td><td>Large inrush, decays</td><td>Confirmed</td><td><span class="pass">PASS</span></td></tr>
+</table>
+<img src="figures/test_current_algebra.png" alt="No-Load Startup">
+<p><em>Stator and rotor currents during no-load startup</em></p>
+
+<h3>6.2 Rated Load Step (TL = 11.9 N*m at t=0.5s)</h3>
+<p>After no-load startup, rated mechanical load is applied at t=0.5s. Verifies torque-speed characteristic.</p>
+<ul>
+<li>Speed drops from synchronous to rated slip speed</li>
+<li>Electromagnetic torque matches load torque in steady state</li>
+<li>Transient torque oscillation during load application</li>
+</ul>
+<table>
+<tr><th>Metric</th><th>Paper</th><th>Simulation</th><th>Match</th></tr>
+<tr><td>Steady-state slip under rated load</td><td>Small slip (rated)</td><td>Confirmed</td><td><span class="pass">PASS</span></td></tr>
+<tr><td>Torque balance (Te=TL in SS)</td><td>Te = 11.9 N*m steady state</td><td>Confirmed</td><td><span class="pass">PASS</span></td></tr>
+</table>
+<img src="figures/test_mechanical.png" alt="Rated Load Step (TL = 11.9 N*m at t=0.5s)">
+<p><em>Rotor speed and electromagnetic torque during load step</em></p>
+
+<h3>6.3 Flux Linkage Waveforms</h3>
+<p>Open-loop verification of flux linkage state trajectories during transient and steady state.</p>
+<ul>
+<li>Flux linkages form circular locus in d-q plane at steady state</li>
+<li>Initial transient shows exponentially decaying DC offset</li>
+<li>Stator flux magnitude consistent with applied voltage and frequency</li>
+</ul>
+<table>
+<tr><th>Metric</th><th>Paper</th><th>Simulation</th><th>Match</th></tr>
+<tr><td>Circular locus shape</td><td>Expected from rotating frame theory</td><td>Confirmed</td><td><span class="pass">PASS</span></td></tr>
+<tr><td>DC offset decay</td><td>Time constant ~ Ls/Rs</td><td>Confirmed</td><td><span class="pass">PASS</span></td></tr>
+</table>
+<img src="figures/test_flux_linkages.png" alt="Flux Linkage Waveforms">
+<p><em>Flux linkage waveforms (d-q axis) during startup and loading</em></p>
+
+<h2>7. Ambiguities and Decisions</h2>
+<ol>
+<li>Paper uses scaled flux linkage equations (Eq. 28-31) multiplied by omega_e for numerical conditioning. Model implements this scaled form.</li>
+<li>Rotor inertia J=0.02 kg*m^2 taken from Table I. Paper does not specify whether this includes connected load.</li>
+<li>Inverter modeled as ideal d-q voltage source (Park transform of balanced 3-phase). No switching harmonics.</li>
+<li>Parameter a1=a3 and a2=a4 due to symmetric inductance matrix (Lr*Ls - Lm^2 denominator). Paper distinguishes them for generality.</li>
+</ol>
+
+<h2>8. Model Architecture</h2>
+<img src="figures/model_toplevel.png" alt="Top-level model">
+<p><em>Top-level Simulink model.</em></p>
+
+<h2>9. Model Files</h2>
+<ul>
+<li><code>induction_motor_dq.slx</code> &mdash; Main Simulink model (hierarchical, 5 states)</li>
+<li><code>induction_motor_dq_arch.slx</code> &mdash; Architecture model with typed bus interfaces</li>
+<li><code>currentalgebra_mdl.slx</code> &mdash; Current Algebra subsystem (standalone)</li>
+<li><code>fluxlinkages_mdl.slx</code> &mdash; Flux Linkages subsystem (standalone)</li>
+<li><code>electromagnetictorque_mdl.slx</code> &mdash; Electromagnetic Torque subsystem (standalone)</li>
+<li><code>mechanicaldynamics_mdl.slx</code> &mdash; Mechanical Dynamics subsystem (standalone)</li>
+</ul>
+
+</body></html>

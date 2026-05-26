@@ -1,7 +1,8 @@
-function [pass, report] = verifyArchitecture(simulinkMdl, archMdl)
+function [pass, report] = verifyArchitecture(simulinkMdl, archMdl, varargin)
 %VERIFYARCHITECTURE Check that a Simulink model conforms to its architecture.
 %
 %   [pass, report] = verifyArchitecture(simulinkMdl, archMdl)
+%   [pass, report] = verifyArchitecture(simulinkMdl, archMdl, busInfo)
 %
 %   Post-build conformance check. Compares the built Simulink model against
 %   the System Composer architecture to verify:
@@ -9,6 +10,7 @@ function [pass, report] = verifyArchitecture(simulinkMdl, archMdl)
 %     2. Every architecture connector has a corresponding wire
 %     3. Port counts match between architecture and implementation
 %     4. No unplanned subsystems exist in the implementation
+%     5. (If busInfo provided) Bus types match interface definitions
 %
 %   Inputs:
 %     simulinkMdl - string, name of the composed Simulink model
@@ -35,7 +37,15 @@ function [pass, report] = verifyArchitecture(simulinkMdl, archMdl)
 %         end
 %     end
 %
-%   See also: generateArchitecture, executePlan, createXToSimProfile
+%   See also: architectureBuilder, generateArchitecture, executePlan, createXToSimProfile
+
+%% Parse optional busInfo argument
+busInfoProvided = false;
+busInfo = struct();
+if nargin >= 3 && isstruct(varargin{1})
+    busInfo = varargin{1};
+    busInfoProvided = isfield(busInfo, 'hasInterfaces') && busInfo.hasInterfaces;
+end
 
 %% Load architecture model if string
 if ischar(archMdl) || isstring(archMdl)
@@ -165,6 +175,82 @@ for i = 1:numel(archComps)
         report.portMismatches(end+1) = entry;
         fprintf('  WARN: Port mismatch on "%s": arch(%d in,%d out) vs sim(%d in,%d out)\n', ...
             compName, archIn, archOut, simIn, simOut);
+    end
+end
+
+%% Check 5: Bus type conformance (if busInfo provided)
+report.busMismatches = struct('component',{}, 'port',{}, 'interface',{}, 'issue',{});
+
+if busInfoProvided
+    fprintf('  --- Bus Type Verification ---\n');
+    for pm = 1:numel(busInfo.portMapping)
+        mapping = busInfo.portMapping(pm);
+        totalChecks = totalChecks + 1;
+
+        % Find the bus definition
+        busDef = [];
+        for bi = 1:numel(busInfo.buses)
+            if strcmp(busInfo.buses(bi).name, mapping.interface)
+                busDef = busInfo.buses(bi);
+                break;
+            end
+        end
+        if isempty(busDef)
+            entry = struct('component', mapping.component, 'port', mapping.port, ...
+                'interface', mapping.interface, 'issue', 'Interface definition not found');
+            report.busMismatches(end+1) = entry;
+            fprintf('    FAIL: %s.%s — interface "%s" not defined\n', ...
+                mapping.component, mapping.port, mapping.interface);
+            continue;
+        end
+
+        % Verify: subsystem has outports matching all bus elements
+        subsysPath = [simulinkMdl '/' mapping.component];
+        if ~strcmp(mapping.direction, 'out')
+            passedChecks = passedChecks + 1;
+            continue;  % Only verify output bus creators for now
+        end
+
+        try
+            outBlks = find_system(subsysPath, 'SearchDepth', 1, 'BlockType', 'Outport');
+            outNames = cellfun(@(b) get_param(b, 'Name'), outBlks, 'UniformOutput', false);
+        catch
+            passedChecks = passedChecks + 1;
+            continue;  % Subsystem doesn't exist (caught in Check 1)
+        end
+
+        % Check each bus element has a corresponding outport
+        elementMap = mapping.elementMap;
+        hasMap = ~isempty(fieldnames(elementMap));
+        missingElems = {};
+        for ei = 1:busDef.nElements
+            elemName = busDef.elements(ei).name;
+            if hasMap && isfield(elementMap, elemName)
+                expectedPort = elementMap.(elemName);
+            else
+                expectedPort = elemName;
+            end
+            % Check if outport exists (try exact name and common suffixes)
+            found = ismember(expectedPort, outNames) || ...
+                    ismember([expectedPort '_out'], outNames) || ...
+                    ismember([expectedPort 'out'], outNames);
+            if ~found
+                missingElems{end+1} = sprintf('%s (expected outport: %s)', elemName, expectedPort); %#ok<AGROW>
+            end
+        end
+
+        if isempty(missingElems)
+            passedChecks = passedChecks + 1;
+            fprintf('    OK: %s.%s matches "%s" (%d elements)\n', ...
+                mapping.component, mapping.port, mapping.interface, busDef.nElements);
+        else
+            entry = struct('component', mapping.component, 'port', mapping.port, ...
+                'interface', mapping.interface, ...
+                'issue', sprintf('Missing elements: %s', strjoin(missingElems, ', ')));
+            report.busMismatches(end+1) = entry;
+            fprintf('    WARN: %s.%s — missing %d/%d elements for "%s"\n', ...
+                mapping.component, mapping.port, numel(missingElems), busDef.nElements, mapping.interface);
+        end
     end
 end
 

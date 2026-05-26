@@ -1180,7 +1180,7 @@ function s = unitToTex(unit)
 %   '\text{mH}' -> '\text{mH}' (pass-through)
     if isempty(unit), s = ''; return; end
     s = unit;
-    % Un-double backslashes from buildRptStruct (MATLAB string '\\Omega'
+    % Un-double backslashes from rpt struct (MATLAB string '\\Omega'
     % is the char sequence \ \ O m e g a; we need single \ for LaTeX output)
     s = regexprep(s, '\\\\([a-zA-Z])', '\\$1');
     % If the unit already contains LaTeX commands (backslash + letter),

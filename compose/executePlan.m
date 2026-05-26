@@ -44,6 +44,11 @@ function [topMdl, result] = executePlan(plan, varargin)
 %     'Verbose'   - logical (default: true), print progress
 %     'DryRun'    - logical (default: false), validate plan without building
 %     'Layout'    - logical (default: true), run layoutSignalFlow
+%     'Spec'      - struct (default: []), enriched spec from Stage A.
+%                   When provided with OutputDir, triggers auto-validation
+%                   (sim + evaluateTests + autoPlotValidation + fillReport).
+%     'OutputDir' - char (default: ''), output directory for report + figures.
+%                   When provided with Spec, triggers Stages E-F automatically.
 %
 %   Outputs:
 %     topMdl  - string, name of composed model (loaded in Simulink)
@@ -52,8 +57,12 @@ function [topMdl, result] = executePlan(plan, varargin)
 %       .composeMeta   - output from composeModel
 %       .buildLog      - struct array: .component, .builder, .status, .time, .error
 %       .totalTime     - total execution time (seconds)
+%       .startTime     - datetime string when executePlan started
 %       .warnings      - cell array of non-fatal issues
 %       .success       - logical, overall success
+%       .simOut        - (if Spec+OutputDir) Simulink.SimulationOutput
+%       .testResults   - (if Spec+OutputDir) evaluateTests result array
+%       .reportFile    - (if Spec+OutputDir) path to generated report.html
 %
 %   Example:
 %     plan.name = 'full_vehicle';
@@ -89,6 +98,8 @@ p.addParameter('Verbose', true, @islogical);
 p.addParameter('DryRun', false, @islogical);
 p.addParameter('Layout', true, @islogical);
 p.addParameter('Architecture', 'auto', @ischar);  % 'auto','on','off'
+p.addParameter('Spec', [], @(x) isempty(x) || isstruct(x));
+p.addParameter('OutputDir', '', @ischar);
 p.parse(plan, varargin{:});
 
 strictMode = p.Results.Strict;
@@ -96,8 +107,11 @@ verbose = p.Results.Verbose;
 dryRun = p.Results.DryRun;
 doLayout = p.Results.Layout;
 archMode = p.Results.Architecture;
+spec = p.Results.Spec;
+outputDir = p.Results.OutputDir;
 
 tStart = tic;
+startTimeStr = datestr(now, 'yyyy-mm-dd HH:MM:SS'); %#ok<TNOW1,DATST>
 topMdl = '';
 
 %% Initialize result
@@ -106,6 +120,7 @@ result.interfaces = [];
 result.composeMeta = struct();
 result.buildLog = struct('component',{}, 'builder',{}, 'status',{}, 'time',{}, 'error',{});
 result.totalTime = 0;
+result.startTime = startTimeStr;
 result.warnings = {};
 result.success = false;
 result.archModel = '';
@@ -293,10 +308,243 @@ if doArch && ~isempty(result.archModel)
     end
 end
 
+%% Phase 4: Equation annotations (AFTER all layout is finalized)
+%  Must be last visual step — any earlier placement gets invalidated by
+%  layoutSignalFlow or addProgrammaticBlocks repositioning blocks.
+if ~isempty(topMdl)
+    % Build equation refs from plan.components
+    eqs = struct('subsystem',{}, 'ref',{});
+    for ei = 1:numel(plan.components)
+        comp = plan.components(ei);
+        if isfield(comp, 'equation_ref') && ~isempty(comp.equation_ref)
+            eqs(end+1).subsystem = comp.name; %#ok<AGROW>
+            eqs(end).ref = ['Eq. ' comp.equation_ref];
+        end
+    end
+    % Also include programmatic blocks with equation_ref
+    if isfield(plan, 'programmatic') && ~isempty(plan.programmatic)
+        for pi_ = 1:numel(plan.programmatic)
+            prog = plan.programmatic(pi_);
+            if isfield(prog, 'equation_ref') && ~isempty(prog.equation_ref)
+                eqs(end+1).subsystem = prog.name; %#ok<AGROW>
+                eqs(end).ref = prog.equation_ref;
+            end
+        end
+    end
+
+    % Build summary text
+    summaryText = plan.name;
+    builders = unique({plan.components.builder});
+    hasProg = isfield(plan, 'programmatic') && ~isempty(plan.programmatic);
+    if hasProg
+        progTypes = {};
+        for pi_ = 1:numel(plan.programmatic)
+            if isfield(plan.programmatic(pi_), 'type') && ~isempty(plan.programmatic(pi_).type)
+                progTypes{end+1} = plan.programmatic(pi_).type; %#ok<AGROW>
+            end
+        end
+        builderStr = strjoin([builders, unique(progTypes)], ', ');
+    else
+        builderStr = strjoin(builders, ', ');
+    end
+    if isfield(plan, 'hierarchy') && ~isempty(plan.hierarchy)
+        pipelineStr = 'Top-Down';
+    elseif nBuilt > 1
+        pipelineStr = 'Bottom-Up';
+    else
+        pipelineStr = 'Single-Component';
+    end
+    summaryText = [summaryText newline ...
+        sprintf('Pipeline: %s (%s) | xToSimV2', pipelineStr, builderStr)];
+
+    if ~isempty(eqs)
+        try
+            addEquationAnnotations(topMdl, eqs, 'Summary', summaryText, 'Clear', true);
+            if verbose, fprintf('addEquationAnnotations: %d annotations placed\n', numel(eqs)); end
+        catch ME
+            result.warnings{end+1} = sprintf('addEquationAnnotations: %s', ME.message);
+        end
+    end
+end
+
 %% Finalize
 result.interfaces = interfaces;
 result.totalTime = toc(tStart);
 result.success = true;
+
+% Build rpt.subsystems skeleton from plan (ensures fillReport always has
+% builder/description/eq_ref data — the LLM cannot "forget" to pass these).
+rptSubs = struct('name',{}, 'eq_ref',{}, 'builder',{}, 'description',{}, ...
+                 'equations',{}, 'parameters',{}, 'notes',{});
+for ri = 1:numel(plan.components)
+    comp = plan.components(ri);
+    rptSubs(ri).name = comp.name;
+    rptSubs(ri).builder = comp.builder;
+    if isfield(comp, 'equation_ref') && ~isempty(comp.equation_ref)
+        rptSubs(ri).eq_ref = comp.equation_ref;
+    else
+        rptSubs(ri).eq_ref = '';
+    end
+    if isfield(comp, 'description') && ~isempty(comp.description)
+        rptSubs(ri).description = comp.description;
+    else
+        rptSubs(ri).description = '';
+    end
+    rptSubs(ri).equations = {};
+    rptSubs(ri).parameters = struct('name',{}, 'value',{}, 'source',{});
+    rptSubs(ri).notes = '';
+end
+% Append programmatic blocks
+if isfield(plan, 'programmatic') && ~isempty(plan.programmatic)
+    for pi_ = 1:numel(plan.programmatic)
+        prog = plan.programmatic(pi_);
+        idx = numel(rptSubs) + 1;
+        rptSubs(idx).name = prog.name;
+        rptSubs(idx).builder = 'MATLABFunction';
+        if isfield(prog, 'equation_ref') && ~isempty(prog.equation_ref)
+            rptSubs(idx).eq_ref = prog.equation_ref;
+        else
+            rptSubs(idx).eq_ref = '';
+        end
+        if isfield(prog, 'description') && ~isempty(prog.description)
+            rptSubs(idx).description = prog.description;
+        else
+            rptSubs(idx).description = '';
+        end
+        rptSubs(idx).equations = {};
+        rptSubs(idx).parameters = struct('name',{}, 'value',{}, 'source',{});
+        rptSubs(idx).notes = '';
+    end
+end
+result.rptSubsystems = rptSubs;
+
+%% Stage E-F: Auto-validate and report (when Spec + OutputDir provided)
+if ~isempty(spec) && ~isempty(outputDir)
+    if verbose, fprintf('\n--- Stage E-F: Validate + Report ---\n'); end
+
+    if ~isfolder(outputDir), mkdir(outputDir); end
+    figDir = fullfile(outputDir, 'figures');
+    if ~isfolder(figDir), mkdir(figDir); end
+
+    % Simulate
+    try
+        simOut = sim(topMdl);
+        result.simOut = simOut;
+        if verbose, fprintf('  Simulation: OK (%.1fs)\n', simOut.SimulationMetadata.TimingInfo.TotalElapsedWallTime); end
+    catch ME
+        result.warnings{end+1} = sprintf('Simulation failed: %s', ME.message);
+        if verbose, fprintf('  Simulation: FAILED — %s\n', ME.message); end
+        simOut = [];
+    end
+
+    % Signal logging
+    if ~isempty(simOut)
+        try
+            addSignalLogging(topMdl, spec, 'flat');
+        catch
+            % Already logged or logging not applicable
+        end
+    end
+
+    % Evaluate tests (if spec defines them)
+    testResults = [];
+    if ~isempty(simOut) && isfield(spec, 'tests') && ~isempty(spec.tests)
+        try
+            tests = spec.tests;
+            % Auto-populate .simulated from logsout if not already filled
+            if isfield(simOut, 'logsout') && ~isempty(simOut.logsout)
+                for ti2 = 1:numel(tests)
+                    if ~isfield(tests(ti2), 'simulated') || isempty(tests(ti2).simulated)
+                        if isfield(tests(ti2), 'signal') && ~isempty(tests(ti2).signal)
+                            try
+                                ds = simOut.logsout.get(tests(ti2).signal);
+                                if ~isempty(ds)
+                                    % Use final value as steady-state measurement
+                                    tests(ti2).simulated = ds.Values.Data(end);
+                                end
+                            catch
+                                % Signal not found in logsout
+                            end
+                        end
+                    end
+                end
+            end
+            testResults = evaluateTests(tests);
+            result.testResults = testResults;
+            if verbose
+                nPass = sum(strcmp({testResults.status}, 'PASS'));
+                fprintf('  Tests: %d/%d PASS\n', nPass, numel(testResults));
+            end
+        catch ME
+            result.warnings{end+1} = sprintf('evaluateTests failed: %s', ME.message);
+            if verbose, fprintf('  Tests: FAILED — %s\n', ME.message); end
+        end
+    end
+
+    % Auto-plot validation
+    if ~isempty(simOut)
+        try
+            autoPlotValidation(topMdl, simOut, spec, figDir);
+            if verbose, fprintf('  Plots: generated in %s\n', figDir); end
+        catch ME
+            result.warnings{end+1} = sprintf('autoPlotValidation failed: %s', ME.message);
+        end
+    end
+
+    % Build report struct and call fillReport
+    buildSecs = result.totalTime;
+    result.totalTime = toc(tStart);  % update to include E-F time
+
+    rpt = struct();
+    rpt.title = plan.name;
+    rpt.source = '';
+    if isfield(spec, 'source'), rpt.source = spec.source; end
+    if isfield(spec, 'title'), rpt.title = spec.title; end
+    rpt.author = 'xToSimV2 Pipeline';
+    rpt.start_time = startTimeStr;
+    rpt.build_time = formatDuration(buildSecs);
+    rpt.duration = formatDuration(result.totalTime);
+    rpt.subsystems = rptSubs;
+    rpt.introduction = sprintf('Model "%s" built by executePlan with %d components.', ...
+        plan.name, numel(plan.components));
+    if isfield(spec, 'introduction'), rpt.introduction = spec.introduction; end
+
+    % Tests section
+    if ~isempty(testResults)
+        rpt.tests = struct('name',{}, 'description',{}, 'results',{}, ...
+            'figure',{}, 'caption',{}, 'comparison',{});
+        for ti = 1:numel(testResults)
+            tr = testResults(ti);
+            rpt.tests(ti).name = tr.name;
+            rpt.tests(ti).description = '';
+            rpt.tests(ti).results = {sprintf('%s (error: %.1f%%)', tr.status, tr.error_pct)};
+            rpt.tests(ti).figure = '';
+            rpt.tests(ti).caption = '';
+            rpt.tests(ti).comparison = struct('metric',{}, 'paper',{}, 'simulated',{}, 'match',{});
+        end
+    end
+
+    % Sim setup
+    rpt.sim_setup = struct('solver', get_param(topMdl, 'Solver'), ...
+        'duration', get_param(topMdl, 'StopTime'), ...
+        'initial_conditions', {{}}, 'notes', '');
+
+    % Files
+    rpt.files = {sprintf('%s.slx — Simulink model', topMdl), ...
+                 'report.html — this report', ...
+                 'figures/ — validation plots'};
+
+    try
+        htmlFile = fillReport(outputDir, rpt);
+        result.reportFile = htmlFile;
+        if verbose, fprintf('  Report: %s\n', htmlFile); end
+    catch ME
+        result.warnings{end+1} = sprintf('fillReport failed: %s', ME.message);
+        if verbose, fprintf('  Report: FAILED — %s\n', ME.message); end
+    end
+else
+    result.totalTime = toc(tStart);
+end
 
 if verbose
     fprintf('\n=== executePlan complete: "%s" (%.1fs) ===\n', plan.name, result.totalTime);
@@ -838,5 +1086,21 @@ function doArch = shouldGenerateArchitecture(plan, mode)
             doArch = false;
         otherwise
             doArch = false;
+    end
+end
+
+%% ===== formatDuration: Convert seconds to human-readable string =====
+function str = formatDuration(secs)
+%FORMATDURATION Convert elapsed seconds to 'Xm Ys' or 'X.Ys' string.
+    if secs < 60
+        str = sprintf('%.1fs', secs);
+    elseif secs < 3600
+        m = floor(secs / 60);
+        s = round(mod(secs, 60));
+        str = sprintf('%dm %ds', m, s);
+    else
+        h = floor(secs / 3600);
+        m = round(mod(secs, 3600) / 60);
+        str = sprintf('%dh %dm', h, m);
     end
 end

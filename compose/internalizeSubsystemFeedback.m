@@ -34,14 +34,16 @@ end
 subPH = get_param(subPath, 'PortHandles');
 nInports = numel(subPH.Inport);
 
-% Build map: Outport number -> integrator name (the internal source)
+% Build map: Outport number -> struct with internal source block name + port
 outports = find_system(subPath, 'SearchDepth', 1, 'BlockType', 'Outport');
-outSrcMap = containers.Map('KeyType', 'double', 'ValueType', 'char');
+outSrcMap = containers.Map('KeyType', 'double', 'ValueType', 'any');
 for i = 1:numel(outports)
     portNum = str2double(get_param(outports{i}, 'Port'));
     pc = get_param(outports{i}, 'PortConnectivity');
     if ~isempty(pc(1).SrcBlock) && pc(1).SrcBlock > 0
-        outSrcMap(portNum) = get_param(pc(1).SrcBlock, 'Name');
+        srcInfo.name = get_param(pc(1).SrcBlock, 'Name');
+        srcInfo.port = pc(1).SrcPort + 1;  % 0-based to 1-based
+        outSrcMap(portNum) = srcInfo;
     end
 end
 
@@ -106,9 +108,12 @@ for i = 1:numel(inports)
 
         % Find the internal block that produces this Outport
         if outSrcMap.isKey(srcPort)
-            fb.intSrcBlock = outSrcMap(srcPort);
+            srcInfo = outSrcMap(srcPort);
+            fb.intSrcBlock = srcInfo.name;
+            fb.intSrcPort = srcInfo.port;
         else
             fb.intSrcBlock = '';
+            fb.intSrcPort = 1;
         end
 
         fbList = [fbList, fb]; %#ok<AGROW>
@@ -159,7 +164,7 @@ for k = 1:numel(fbList)
     % Step 2: Wire internal source block to each destination
     for d = 1:numel(dstBlocks)
         try
-            add_line(subPath, [fb.intSrcBlock '/1'], ...
+            add_line(subPath, [fb.intSrcBlock '/' num2str(fb.intSrcPort)], ...
                 [dstBlocks{d} '/' num2str(dstPorts(d))], ...
                 'autorouting', 'smart');
         catch me

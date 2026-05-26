@@ -2,15 +2,35 @@
 
 ## When to Use
 
-**Automatic threshold (Phase 11 decision):**
-Use Bus Objects when ALL of the following are true:
+**HARD RULE — Subsystem boundary bus mandate:**
+Any subsystem with **more than 3 Inports** OR **more than 3 Outports** MUST use a typed bus at that boundary. No exceptions. This is not a suggestion — it is enforced at composition time.
+
+| Ports at boundary | Action |
+|---|---|
+| ≤3 Inports AND ≤3 Outports | Scalar lines OK |
+| >3 Inports OR >3 Outports | Typed bus REQUIRED — group into named bus(es) |
+
+Examples:
+- Dynamics_6DOF (6 in, 12 out) → `ForcesAndMoments` bus input + `AircraftState` bus output
+- AeroModel (12 in, 6 out) → bus on both sides
+- Atmosphere (1 in, 4 out) → `AtmosphereState` bus output
+- FlightControl (3 in, 3 out) → scalar OK (at threshold)
+- Engine (3 in, 2 out) → scalar OK
+
+**This rule applies to:**
+- Components built by any builder (odeBuilder, blocksetBuilder, stateflowBuilder, etc.)
+- Wrapped blockset blocks (use `wrapBlocksetBlock` which already produces bus ports)
+- Any subsystem copied into composition
+
+**Never work around this rule** with Mux/Demux at the subsystem boundary. If a blockset block has vector ports, wrap it with `wrapBlocksetBlock` to get typed bus interfaces. If an odeBuilder component has many outputs, use `internalizeBusOutput` to bundle them into a bus at the subsystem boundary.
+
+**Legacy threshold (Phase 11 — single-model hierarchy):**
+For single-model reorganization (not multi-builder composition), the softer threshold still applies:
 - 4+ subsystems in the model
 - 10+ inter-subsystem signal lines (count before grouping)
 - Signals group naturally by producer (3+ signals per bus)
 
-If thresholds are not met, use named individual lines (simpler, easier to debug).
-
-**User override:** Respect `spec.use_bus = true/false` if set. Otherwise apply the threshold rule.
+**User override:** Respect `spec.use_bus = true/false` if set.
 
 ## Core Concept
 
